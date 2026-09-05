@@ -98,12 +98,20 @@ def _safe_trigger(metadata: dict) -> float:
     return max(0.0, min(1.0, v))
 
 
+# Named WebXR buttons the event handler actually dispatches on. Diagnostic extras
+# (e.g. `_rawPressed` arrays the headset page used to attach) must not leak in —
+# a non-empty list is truthy and would look like a permanently-held button.
+_KNOWN_VR_BUTTONS = frozenset({"x", "y", "a", "b", "squeeze", "thumbstick", "menu"})
+
+
 def _safe_buttons(metadata: dict) -> dict:
-    """Return buttons dict, or empty dict if invalid."""
+    """Return a dict of known boolean button names, or empty if invalid."""
     if not isinstance(metadata, dict):
         return {}
     b = metadata.get("buttons")
-    return b if isinstance(b, dict) else {}
+    if not isinstance(b, dict):
+        return {}
+    return {k: bool(v) for k, v in b.items() if k in _KNOWN_VR_BUTTONS}
 
 
 def _safe_head_angles(metadata: dict) -> tuple[float, float]:
@@ -1139,7 +1147,12 @@ class XLerobotVRTeleop(Teleoperator):
         """
         if not self.config.stream_cameras_to_vr or self.vr_monitor is None:
             return
-        self.vr_monitor.send_status({"episode_event": event})
+        # Include recording_active so a partial ping still updates the HUD indicator
+        # (the client merges status fields; without this the REC/READY state would
+        # lag until the next 0.2s periodic task/episode push).
+        self.vr_monitor.send_status(
+            {"episode_event": event, "recording_active": event == "start"}
+        )
 
     def _get_noop_lift_action(self, robot) -> dict[str, Any]:
         """When lift axis is enabled, return zero velocity so lift does not keep moving."""
@@ -1730,7 +1743,7 @@ class VREventHandler:
         self._passthrough_enabled = False
 
     def reset_recording_gate(self) -> None:
-        """Arm the recording gate: the next LEFT X press opens it instead of re-recording.
+        """Arm the recording gate: the next LEFT X press opens it instead of its normal button_map action.
 
         Called by lerobot_record.py at the start of each episode attempt, before any frames are
         captured, so the operator can freely reposition the robot and only start the actual
@@ -1850,7 +1863,7 @@ class VREventHandler:
 
         self.prev_states[prev_key] = pressed
 
-    def _process_left_menu(self, pressed: bool) -> None:
+    def _process_left_menu(self, pressed: bool, raw_buttons: dict | None = None) -> None:
         """Edge/hold-detect the LEFT menu button.
 
         A tap dispatches its button_map semantic (stop_session by default) on release, same
@@ -1859,9 +1872,17 @@ class VREventHandler:
         hold doesn't also stop the session. Handled separately from ``_process_button``
         because it needs release-time dispatch and hold-duration tracking that the generic
         edge-only path doesn't do.
+
+        ``raw_buttons``: a VR packet that omits the 'menu' key entirely is a transient drop, not
+        a real release — without this guard it reads as "released" while actually still held,
+        which could fire the release-time semantic (stop_session by default) from a single
+        dropped frame mid-hold. Same protection as the other buttons — see _process_left_x.
         """
-        now = time.monotonic()
         prev_pressed = bool(self.prev_states.get('button_menu', False))
+        if raw_buttons is not None and 'menu' not in raw_buttons:
+            pressed = prev_pressed
+
+        now = time.monotonic()
         long_press_fired = bool(self.prev_states.get('menu_long_press_fired', False))
 
         if pressed and not prev_pressed:
@@ -1877,17 +1898,28 @@ class VREventHandler:
 
         self.prev_states['button_menu'] = pressed
 
-    def _process_left_x(self, pressed: bool) -> None:
+    def _process_left_x(self, pressed: bool, raw_buttons: dict | None = None) -> None:
         """Edge-detect LEFT X, special-cased while ``awaiting_recording_start`` is set.
 
         While the recording gate is armed (see ``reset_recording_gate``), a rising edge opens
         the gate (self-clearing pulse on "recording_gate_open") instead of dispatching X's
-        normal button_map semantic (rerecord_episode by default) — pressing X is how the
-        operator says "start recording now" for that episode. Once the gate has opened for this
-        episode, X reverts to its normal behavior for the rest of the episode.
+        normal button_map semantic (unmapped by default -- see DEFAULT_VR_BUTTON_MAP for why) --
+        pressing X is how the operator says "start recording now" for that episode. Once the
+        gate has opened for this episode, X reverts to its normal (default: no-op) behavior for
+        the rest of the episode.
+
+        ``raw_buttons`` guards against a VR packet that omits the 'x' key entirely (a transient
+        WebXR gamepad glitch, not a real release): without it, that single dropped packet reads
+        as "button released", so a real tap landing right after can have its rising edge eaten.
+        Same protection the right-hand buttons already have via ``_process_button``'s
+        ``guard_missing`` — this branch bypasses ``_process_button`` (it needs release-time
+        recording-gate semantics ``_process_button`` doesn't provide), so it needs its own copy.
         """
+        prev_pressed = bool(self.prev_states.get('button_x', False))
+        if raw_buttons is not None and 'x' not in raw_buttons:
+            pressed = prev_pressed
+
         if self.awaiting_recording_start:
-            prev_pressed = bool(self.prev_states.get('button_x', False))
             if pressed and not prev_pressed:
                 self.awaiting_recording_start = False
                 self.events["recording_gate_open"] = True
@@ -1896,8 +1928,13 @@ class VREventHandler:
                     self.vr_monitor.send_status({"recording_enabled": True})
             self.prev_states['button_x'] = pressed
         else:
-            self.events["recording_gate_open"] = False
-            self._process_button("left", "x", pressed, "button_x")
+            # Do NOT clear recording_gate_open here. It is a sticky pulse consumed by
+            # lerobot_record.py's wait loop; later packets in the same 0.5s record_loop
+            # burst would otherwise overwrite it back to False via events.update() and
+            # the wait would never observe the press.
+            # `pressed` already absorbed the missing-key guard above, so no need to pass
+            # guard_missing/raw_buttons through here too.
+            self._process_button("left", "x", pressed, "button_x", ts_key="left_x_last_press_ts")
 
     def _process_left_controller(self, metadata):
         """Process left controller input (session/DAgger buttons per ``button_map``)."""
@@ -1914,11 +1951,28 @@ class VREventHandler:
         # IMPORTANT: Do NOT map thumbstick *movement* to session events.
         # The left thumbstick X axis is used for base rotation, so only the
         # click (button) is bound here, not the analog axis.
-        self._process_left_x(bool(buttons.get('x', False)))
-        self._process_button("left", "y", bool(buttons.get('y', False)), "button_y")
-        self._process_left_menu(bool(buttons.get('menu', False)))
+        # Same guard_missing + debounce hardening as the right-hand buttons below: a VR packet
+        # that omits a button key is a transient drop, not a real release, and left-hand taps
+        # were previously unprotected against it (see _process_left_x docstring).
+        self._process_left_x(bool(buttons.get('x', False)), raw_buttons=buttons)
         self._process_button(
-            "left", "thumbstick", bool(buttons.get('thumbstick', False)), "button_thumbstick"
+            "left",
+            "y",
+            bool(buttons.get('y', False)),
+            "button_y",
+            ts_key="left_y_last_press_ts",
+            guard_missing=True,
+            raw_buttons=buttons,
+        )
+        self._process_left_menu(bool(buttons.get('menu', False)), raw_buttons=buttons)
+        self._process_button(
+            "left",
+            "thumbstick",
+            bool(buttons.get('thumbstick', False)),
+            "button_thumbstick",
+            ts_key="left_thumbstick_last_press_ts",
+            guard_missing=True,
+            raw_buttons=buttons,
         )
 
         # Detect trigger key events
@@ -2036,7 +2090,8 @@ class VREventHandler:
             (tap instead for its normal button_map action above)
           - LEFT X button: at the start of each episode, robot is driven but NOT recorded
             until X is pressed once (plays a ding) — reposition freely first, then press X
-            to start capturing frames. After that, X reverts to its button_map action above.
+            to start capturing frames. After that, X does nothing by default (not bound in
+            button_map) so pressing it again mid-episode can't accidentally discard progress.
         ===================================================================
         """
         logger.info(guide)

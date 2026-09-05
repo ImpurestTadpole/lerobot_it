@@ -54,7 +54,12 @@ from ..config import TeleoperatorConfig
 # explicitly via --teleop.button_map='{"right.a": "toggle_intervention", ...}' until DAgger gets
 # its own default button layout (tracked separately).
 DEFAULT_VR_BUTTON_MAP: dict[str, str] = {
-    "left.x": "rerecord_episode",  # also opens the recording gate on the first press (see above)
+    # Deliberately NOT bound to rerecord_episode: X is also the button that opens the recording
+    # gate (see above), so operators instinctively press it again once recording is under way. If
+    # X also meant "discard episode" post-gate, every one of those presses would silently wipe the
+    # episode-in-progress -- it would look like "recording never starts" even though it did. Y is
+    # the sole rerecord button so a genuine discard is a deliberate, distinct action.
+    # "left.x": "rerecord_episode",
     "left.y": "rerecord_episode",
     "left.menu": "stop_session",  # tap; long-press toggles passthrough instead (see above)
     "left.thumbstick": "reset_position",
