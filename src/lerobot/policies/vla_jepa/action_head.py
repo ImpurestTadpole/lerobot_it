@@ -41,6 +41,7 @@ else:
     register_to_config = lambda f: f  # noqa: E731
     Attention = FeedForward = TimestepEmbedding = Timesteps = None
 
+from ..common.flow_matching import FlowConvention, euler_integrate, make_flow_matching_inputs
 from .configuration_vla_jepa import VLAJEPAConfig
 
 
@@ -298,8 +299,9 @@ class VLAJEPAActionHead(nn.Module):
     ) -> torch.Tensor:
         noise = torch.randn_like(actions)
         t = self.sample_time(actions.shape[0], actions.device, actions.dtype)
-        noisy_actions = (1 - t[:, None, None]) * noise + t[:, None, None] * actions
-        velocity = actions - noise
+        noisy_actions, velocity, _ = make_flow_matching_inputs(
+            actions, noise, t, convention=FlowConvention.NOISE_AT_ZERO
+        )
         t_discretized = (t * self.config.action_num_timestep_buckets).long()
 
         hidden_states = self._build_inputs(noisy_actions, state, t_discretized)
@@ -348,36 +350,33 @@ class VLAJEPAActionHead(nn.Module):
                 dtype=conditioning_tokens.dtype,
                 device=conditioning_tokens.device,
             )
-        actions = noise.to(device=conditioning_tokens.device, dtype=conditioning_tokens.dtype)
-        dt = 1.0 / max(self.num_inference_timesteps, 1)
-        for step in range(self.num_inference_timesteps):
-            t_cont = step / float(max(self.num_inference_timesteps, 1))
-            t_value = int(t_cont * self.config.action_num_timestep_buckets)
-            timesteps = torch.full(
-                (batch_size,), t_value, device=conditioning_tokens.device, dtype=torch.long
+        noise = noise.to(device=conditioning_tokens.device, dtype=conditioning_tokens.dtype)
+        num_steps = self.num_inference_timesteps
+
+        def denoise_fn(x_t: torch.Tensor, _time: torch.Tensor, step: int) -> torch.Tensor:
+            t_value = int(step / float(num_steps) * self.config.action_num_timestep_buckets)
+            timesteps = torch.full((batch_size,), t_value, device=x_t.device, dtype=torch.long)
+            hidden_states = self._build_inputs(x_t, state, timesteps)
+            pred = self.model(
+                hidden_states=hidden_states,
+                encoder_hidden_states=conditioning_tokens,
+                timestep=timesteps,
             )
+            return self.action_decoder(pred[:, -self.action_horizon :])
 
-            def velocity(x: torch.Tensor, timesteps: torch.Tensor = timesteps) -> torch.Tensor:
-                pred = self.model(
-                    hidden_states=self._build_inputs(x, state, timesteps),
-                    encoder_hidden_states=conditioning_tokens,
-                    timestep=timesteps,
-                )
-                return self.action_decoder(pred[:, -self.action_horizon :])
+        rtc_enabled = rtc_processor is not None and prev_chunk_left_over is not None
+        if rtc_enabled:
+            prev_chunk_left_over = prev_chunk_left_over.to(device=noise.device, dtype=noise.dtype)
 
-            if rtc_processor is not None and prev_chunk_left_over is not None:
-                # Same convention as MolmoAct2: RTC integrates from t=1 (noise) to t=0, this head
-                # from t=0 to t=1, so time and velocity are mirrored around the RTC call.
-                prefix = prev_chunk_left_over.to(device=actions.device, dtype=actions.dtype)
-                pred_velocity = -rtc_processor.denoise_step(
-                    x_t=actions,
-                    prev_chunk_left_over=prefix,
-                    inference_delay=int(inference_delay or 0),
-                    time=1.0 - t_cont,
-                    original_denoise_step_partial=lambda x: -velocity(x),
-                    execution_horizon=execution_horizon,
-                )
-            else:
-                pred_velocity = velocity(actions)
-            actions = actions + dt * pred_velocity
-        return actions
+        return euler_integrate(
+            denoise_fn,
+            noise,
+            num_steps,
+            convention=FlowConvention.NOISE_AT_ZERO,
+            step_aware=True,
+            rtc_processor=rtc_processor,
+            rtc_enabled=rtc_enabled,
+            inference_delay=int(inference_delay or 0),
+            prev_chunk_left_over=prev_chunk_left_over,
+            execution_horizon=execution_horizon,
+        )
