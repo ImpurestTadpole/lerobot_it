@@ -67,6 +67,16 @@ lerobot-teleoperate \
   --display_data=true
 ```
 
+Example driving a mobile robot's base from the keyboard, with no leader arm (the arm holds its position):
+
+```shell
+lerobot-teleoperate \
+  --robot.type=lekiwi_client \
+  --robot.remote_ip=172.18.134.136 \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard
+```
+
 """
 
 import inspect
@@ -97,6 +107,7 @@ from lerobot.robots import (  # noqa: F401
     gem_follower,
     hope_jr,
     koch_follower,
+    lekiwi,
     make_robot_from_config,
     ob15,
     ob15_arms,
@@ -117,6 +128,7 @@ from lerobot.teleoperators import (  # noqa: F401
     bi_openarm_mini,
     bi_rebot_102_leader,
     bi_so_leader,
+    composite,
     gamepad,
     homunculus,
     keyboard,
@@ -143,7 +155,6 @@ from lerobot.utils.visualization_utils import (
 
 @dataclass
 class TeleoperateConfig:
-    # TODO: pepijn, steven: if more robots require multiple teleoperators (like lekiwi) its good to make this possibele in teleop.py and record.py with List[Teleoperator]
     teleop: TeleoperatorConfig
     robot: RobotConfig
     # Limit the maximum frames per second.
@@ -207,7 +218,7 @@ def teleop_loop(
     start = time.perf_counter()
 
     # Stream cameras to the VR headset (xlerobot_vr only) if the teleoperator opted in.
-    stream_cameras_to_vr = bool(getattr(teleop.config, "stream_cameras_to_vr", False))
+    stream_cameras_to_vr = bool(getattr(getattr(teleop, "config", None), "stream_cameras_to_vr", False))
 
     # Frame counter for camera reads (read cameras every Nth frame for visualization)
     frame_counter = 0
@@ -221,7 +232,7 @@ def teleop_loop(
         # rate-limits sends to camera_stream_fps regardless, so reading faster than that just adds
         # control-loop latency for no benefit — and on this robot, hammering a flaky camera every
         # tick can stall the whole control loop, not just the display path).
-        camera_stream_fps = float(getattr(teleop.config, "camera_stream_fps", 10.0))
+        camera_stream_fps = float(getattr(getattr(teleop, "config", None), "camera_stream_fps", 10.0))
         camera_read_interval = max(1, round(fps / max(camera_stream_fps, 1e-6)))
     else:
         # No need to read cameras for control.
@@ -336,10 +347,14 @@ def teleoperate(cfg: TeleoperateConfig):
         else cfg.display_compressed_images
     )
 
-    teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
     check_control_rate(robot, cfg.fps, "--fps")
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    teleop = make_teleoperator_from_config(
+        cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+    )
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors(
+        teleop, robot
+    )
 
     # XLerobot VR needs the robot reference to initialize its arm/head controllers
     # (calibrate() maps VR-space targets to the robot's current joint positions).

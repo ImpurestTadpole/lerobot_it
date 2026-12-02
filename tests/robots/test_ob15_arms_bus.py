@@ -324,7 +324,7 @@ class _VRLikeTeleop(Teleoperator):
     config_class = _VRLikeTeleopConfig
     name = "ob15_arms_test_vr_like"
 
-    def __init__(self, config):
+    def __init__(self, config, arm_action_prefix=""):
         super().__init__(config)
         self._t = 0
         self._connected = False

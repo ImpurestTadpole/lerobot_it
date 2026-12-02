@@ -138,7 +138,7 @@ hardware = [
     "lerobot[deepdiff-dep]",
 ]
 viz = [
-    "rerun-sdk>=0.24.0,<0.34.0",
+    "rerun-sdk>=0.38.1,<0.45.0",
     "foxglove-sdk>=0.25.1,<0.26.0",
 ]
 # ── User-facing composite extras (map to CLI scripts) ─────
@@ -441,6 +441,7 @@ lerobot-extract-subset="lerobot.data_processing.extract_subset:main"
 lerobot-umi-retarget="lerobot.data_processing.umi_retarget:main"
 lerobot-joint-to-ee="lerobot.data_processing.joint_to_ee:main"
 lerobot-policy-server="lerobot.scripts.lerobot_policy_server:main"
+lerobot-score="lerobot.scripts.lerobot_score:main"
 
 # ---------------- Tool Configurations ----------------
 
