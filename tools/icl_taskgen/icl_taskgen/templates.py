@@ -22,12 +22,33 @@ import batchplan as bp
 
 # A 5-DOF hand can't hold an arbitrary orientation: position to 1 mm, orientation best effort.
 IK5 = bp.IkOptions(seeds=256, iterations=60, rotation_weight=0.02, rotation_tolerance=0.3)
-PLAN5 = bp.PlanOptions(goal_ik=IK5)
-# Straight moves: within 1 mm of the line, fingers' axis within ~3 deg of the grasp's.
-LINE_TOLERANCE = bp.PoseTolerance.axis_aligned(0.001, 0.05)
-# Lifting may tilt the fingers more: high above the table near the base, a 5-DOF arm cannot keep
-# them vertical (SO-101: lifts stopped 70-75% of the way up at 0.05 rad).
-LIFT_TOLERANCE = bp.PoseTolerance.axis_aligned(0.002, 0.25)
+TILT = 0.15  # rad, ~9 deg: the OB15's one tilt allowance for every top-down step
+TOPDOWN_IK = bp.IkOptions(seeds=256, iterations=60, rotation_tolerance=TILT)
+
+
+@dataclass(frozen=True)
+class Motion:
+    """How strictly a robot's top-down steps hold the fingers' direction.
+
+    `goal_ik` solves the plan's goal above a grasp; `line` and `lift` are the straight moves'
+    tolerances (down/along, and carrying up or retreating). The defaults suit the SO-101, whose
+    hand frame is not aligned with its fingers: a relaxed goal IK, lines held to 0.05 rad, lifts to
+    0.25 (lifts stopped 70-75% of the way up at 0.05). OB15_MOTION uses one tilt for all three:
+    with a looser goal IK than line tolerance, the OB15's plans landed tilted where the straight
+    move down could not start (13 of 40 picks).
+    """
+
+    goal_ik: bp.IkOptions = field(default_factory=lambda: IK5)
+    line: bp.PoseTolerance = field(default_factory=lambda: bp.PoseTolerance.axis_aligned(0.001, 0.05))
+    lift: bp.PoseTolerance = field(default_factory=lambda: bp.PoseTolerance.axis_aligned(0.002, 0.25))
+
+    @property
+    def plan(self) -> bp.PlanOptions:
+        return bp.PlanOptions(goal_ik=self.goal_ik)
+
+
+SO101_MOTION = Motion()
+OB15_MOTION = Motion(TOPDOWN_IK, bp.PoseTolerance.axis_aligned(0.001, TILT), bp.PoseTolerance.axis_aligned(0.002, TILT))
 
 
 @dataclass
@@ -104,6 +125,7 @@ def pick_lift(
     dt: float = 1 / 30,
     gripper_time: float = 0.5,
     grasp_options: bp.ShapeGraspOptions | None = None,
+    motion: Motion = SO101_MOTION,
 ) -> list[PickResult]:
     """Pick up and lift each spec's box, all specs batched per stage. Tries each top-down grasp
     in turn, until one gets through or none is left."""
@@ -142,7 +164,7 @@ def pick_lift(
         planned = bp.plan(
             device, free,
             [bp.PlanProblem(specs[i].world, specs[i].start, _shift(goals[i][1], specs[i].approach)) for i in pending],
-            PLAN5,
+            motion.plan,
         )
         ok_plan = {}
         for k, i in enumerate(pending):
@@ -155,7 +177,7 @@ def pick_lift(
         down_ids = list(ok_plan)
         downs = bp.follow(
             device, touching,
-            [bp.ToolPath(specs[i].world, np.asarray(ok_plan[i])[-1], [goals[i][1]], tolerance=LINE_TOLERANCE)
+            [bp.ToolPath(specs[i].world, np.asarray(ok_plan[i])[-1], [goals[i][1]], tolerance=motion.line)
              for i in down_ids],
         ) if down_ids else None
         ok_down = {}
@@ -171,7 +193,7 @@ def pick_lift(
             device, lifting,
             [bp.ToolPath(
                 specs[i].world, np.asarray(ok_down[i])[-1], [_shift(goals[i][1], specs[i].lift)],
-                tolerance=LIFT_TOLERANCE,
+                tolerance=motion.lift,
                 holding=bp.Held(0, worlds[specs[i].world].obstacles[specs[i].box], goals[i][0]),
             ) for i in lift_ids],
         ) if lift_ids else None
@@ -276,11 +298,12 @@ def pick_place(
     hand: bp.Gripper,
     dt: float = 1 / 30,
     gripper_time: float = 0.5,
+    motion: Motion = SO101_MOTION,
 ) -> list[PickResult]:
     """`pick_lift`, then carry (planned, holding the box), lower straight onto the support, open,
     and back off straight up. Results carry the PlaceSpec in `spec`; stages "carry", "lower" and
     "retreat" are added to pick's."""
-    picks = pick_lift(device, robot, worlds, [s.pick for s in specs], hand, dt, gripper_time)
+    picks = pick_lift(device, robot, worlds, [s.pick for s in specs], hand, dt, gripper_time, motion=motion)
     results = [PickResult(s, stage=p.stage, reason=p.reason) for s, p in zip(specs, picks)]
     ids = [i for i, p in enumerate(picks) if p.demo is not None]
     if not ids:
@@ -306,7 +329,7 @@ def pick_place(
     carry = bp.plan(device, carry_w, [
         bp.PlanProblem(specs[i].world, picks[i].end_q, _shift(hand_at_place(i), specs[i].approach), holding=held(i))
         for i in ids
-    ], PLAN5)
+    ], motion.plan)
     carried = {}
     for k, i in enumerate(ids):
         if carry.failures[k] is None:
@@ -314,10 +337,10 @@ def pick_place(
         else:
             results[i].stage, results[i].reason = "carry", str(carry.failures[k])
     lowered = _follow(device, lower_w, list(carried), results, "lower", lambda i: bp.ToolPath(
-        specs[i].world, np.asarray(carried[i])[-1], [hand_at_place(i)], tolerance=LIFT_TOLERANCE, holding=held(i)))
+        specs[i].world, np.asarray(carried[i])[-1], [hand_at_place(i)], tolerance=motion.lift, holding=held(i)))
     retreats = _follow(device, retreat_w, list(lowered), results, "retreat", lambda i: bp.ToolPath(
         specs[i].world, np.asarray(lowered[i])[-1], [_shift(hand_at_place(i), specs[i].approach)],
-        tolerance=LIFT_TOLERANCE))
+        tolerance=motion.lift))
     for i in retreats:
         s, g, speed = specs[i], picks[i].grasp, specs[i].pick.speed_scale
         segs = list(picks[i].segments)
@@ -385,6 +408,7 @@ def push(
     worlds: list[bp.World],
     specs: list[PushSpec],
     dt: float = 1 / 30,
+    motion: Motion = SO101_MOTION,
 ) -> list[PickResult]:
     """Plan to above the point behind the box, move straight down beside it, push straight along
     the heading (the box moves with the fingers once they reach it), then back off straight up.
@@ -414,7 +438,7 @@ def push(
 
     planned = bp.plan(device, free, [
         bp.PlanProblem(s.world, s.start, _shift(geo[i][0], s.above)) for i, s in enumerate(specs)
-    ], PLAN5)
+    ], motion.plan)
     above = {}
     for i in range(len(specs)):
         if planned.failures[i] is None:
@@ -422,11 +446,11 @@ def push(
         else:
             results[i].stage, results[i].reason = "plan", str(planned.failures[i])
     downs = _follow(device, free, list(above), results, "down", lambda i: bp.ToolPath(
-        specs[i].world, np.asarray(above[i])[-1], [geo[i][0]], tolerance=LINE_TOLERANCE))
+        specs[i].world, np.asarray(above[i])[-1], [geo[i][0]], tolerance=motion.line))
     pushes = _follow(device, no_box, list(downs), results, "push", lambda i: bp.ToolPath(
-        specs[i].world, np.asarray(downs[i])[-1], [geo[i][1]], tolerance=LINE_TOLERANCE))
+        specs[i].world, np.asarray(downs[i])[-1], [geo[i][1]], tolerance=motion.line))
     ups = _follow(device, after, list(pushes), results, "retreat", lambda i: bp.ToolPath(
-        specs[i].world, np.asarray(pushes[i])[-1], [_shift(geo[i][1], specs[i].above)], tolerance=LIFT_TOLERANCE))
+        specs[i].world, np.asarray(pushes[i])[-1], [_shift(geo[i][1], specs[i].above)], tolerance=motion.lift))
     for i in ups:
         s = specs[i]
         pre, _, d, box, moved = geo[i]

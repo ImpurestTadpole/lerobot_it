@@ -1,0 +1,73 @@
+# OB15, right arm: robot model, hold pose, units. Read by icl_taskgen.robot.
+# Values marked FILL IN are measurements of the real robot; nothing that needs them runs until set.
+
+robot:
+  # The description bringup.launch.py uses, expanded with xacro (ROS 2 Humble). The SO-101-style
+  # arms and the PincOpen gripper meshes resolve through package_dirs (ob15_description,
+  # pinc_open_driver).
+  xacro: /home/owen/ros2_ws/src/ob15_description/urdf/ob15.xacro
+  ros_setup: [/opt/ros/humble/setup.bash, /home/owen/ros2_ws/install/setup.bash]
+  package_dirs: [/home/owen/ros2_ws/src]
+  srdf: /home/owen/ros2_ws/src/ob15_moveit_config/config/ob15.srdf
+  joint_limits: /home/owen/ros2_ws/src/ob15_moveit_config/config/joint_limits.yaml
+  sphere_budget: 400
+  arm: right  # the arm that moves; the other is held at `other_arm_rest`
+
+  # Hand frame: on the PincOpen base, fingers along its +x. batchplan's hands take z along the
+  # fingers and y along the closing direction: a quarter turn about y (z -> x), at the fingertips.
+  hand_base: "{arm}_pinc_open_base_link"
+  tcp_offset: [0.1235, 0.0, 0.0]  # m along hand_base x: the fingertips' middle (qualify: 0.0 mm past)
+  tcp_rotation: [0.0, 0.7071068, 0.0, 0.7071068]  # xyzw; Step 2 checks y is the closing direction
+
+hold:
+  # The pose the robot holds while an arm works (as ob15_arms' hold_from records it).
+  # ob15_arms' gantry.height_mm: mm DOWN from the top hard stop (zero_at_limit), default 25
+  # (arms_only.DEFAULT_LIFT_MM). URDF gantry_axis is prismatic along -z: gantry_axis = mm / 1000.
+  lift_mm: null        # FILL IN: lift height, mm
+  head_pan_deg: null   # FILL IN
+  head_tilt_deg: null  # FILL IN
+  # The other arm, URDF radians (joint_1..5): the stow pose of ob15_mission (mission_node.py,
+  # stowed_left), joint_2 clamped from 1.78 to its URDF limit 1.7768.
+  other_arm_rest: [0.27, 1.7768, 1.66, 1.25, 0.14]
+  wheels: [0.0, 0.0, 0.0]
+
+gripper:
+  # PincOpen: URDF {arm}_pinc_open_gripper, -2.44 rad open .. 0 closed (4 mimic joints follow).
+  urdf_open: -2.44
+  urdf_closed: 0.0
+  # Measured on the real gripper (Step 2): pad gap in mm at a LeRobot gripper.pos value.
+  open_mm: null     # FILL IN (N)
+  open_pos: null    # FILL IN (A): gripper.pos where the gap is open_mm
+  closed_mm: null   # FILL IN (M)
+  closed_pos: null  # FILL IN (B): gripper.pos where the gap is closed_mm
+
+mapping:
+  # URDF rad = direction * radians(LeRobot deg), per joint shoulder_pan, shoulder_lift,
+  # elbow_flex, wrist_flex, wrist_roll. From the ROS driver: sts3215_node.cpp reads
+  # rad = dir * (raw * 2pi/4095 - offset), offset = the LeRobot calibration mid-point, and
+  # LeRobot use_degrees is (raw - mid) * 360/4095. Directions from the driver's yaml
+  # (ob15_head_feedback_motors.yaml for the right arm, ob15_motors.yaml for the left): joint 2 is
+  # VERIFIED on both arms; joints 1, 3, 4, 5 are not. The FK check (fk_check) settles them.
+  # Evidence from real data (scripts/probe_real_fk.py --signs, keys_into_bowl_ob15_depth_rgb,
+  # 70 episodes): with [1, 1, 1, 1, 1] each episode's lowest hand point scatters (IQR 5.6 cm) at
+  # shoulder height with the fingers horizontal (87 deg), unlike a tabletop task. Flipping j4
+  # ([1, 1, 1, -1, 1]: table z 0.598, IQR 1.4 cm, fingers 11 deg from vertical) or j3 and j4
+  # ([1, 1, -1, -1, 1]: z 0.541, IQR 1.2 cm, 6 deg) puts them on one plane. Unchanged here until
+  # the FK check (fk_check) or a measured table height picks one.
+  right:
+    directions: [1, 1, 1, 1, 1]
+  left:
+    directions: [1, -1, 1, 1, 1]
+
+ik:
+  seeds: 256
+  iterations: 60
+  rotation_weight: 0.02     # 5-DOF: position first, orientation best effort
+  rotation_tolerance: 0.3   # rad
+
+# FK check (Step 2 gate): recorded real poses, LeRobot .pos values in degrees for the arm's
+# shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, and the measured fingertip
+# position in base_link (m). FILL IN 3-4 entries.
+fk_check: []
+#  - pos_deg: [0, 0, 0, 0, 0]
+#    fingertips_m: [0.0, 0.0, 0.0]
