@@ -1,0 +1,6 @@
+.venv/
+# batchplan's source at the pinned tag (assets, scripts/validate_lerobot.py, replay_mujoco.py): fetch_batchplan.sh
+third_party/
+data/
+*.spheres.json
+__pycache__/
