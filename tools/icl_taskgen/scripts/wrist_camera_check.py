@@ -71,16 +71,20 @@ def build(urdf: Path):
     spec.worldbody.add_light(pos=[0.5, -0.5, 1.5], dir=[0, 0.3, -1], diffuse=[0.4, 0.4, 0.4])
     # A floor and the recordings' table (top z 0.59 in base_link) for context.
     spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.25, 0.4, 0.015], pos=[0.25, -0.1, 0.575], rgba=[0.85, 0.85, 0.8, 1])
-    body = spec.body("right_pinc_open_base_link")
-    for name, up in (("upright", UP), ("flipped", -UP)):
-        z = -VIEW  # MuJoCo cameras look along -z
-        y = up
-        x = np.cross(y, z)
-        body.add_camera(name=f"wrist_{name}", pos=list(CAM_POS), xyaxes=[*x, *y], fovy=fovy(103))
+    # The same pose on both grippers: it lies on the gripper's centre plane (y = 0), so the left
+    # camera, mirrored across the robot's centreline, has the same numbers in its own gripper frame
+    # (the URDF's left and right wrist camera joints agree, as do the gripper mounts).
+    for side in ("right", "left"):
+        body = spec.body(f"{side}_pinc_open_base_link")
+        for name, up in (("upright", UP), ("flipped", -UP)):
+            z = -VIEW  # MuJoCo cameras look along -z
+            y = up
+            x = np.cross(y, z)
+            body.add_camera(name=f"{side}_wrist_{name}", pos=list(CAM_POS), xyaxes=[*x, *y], fovy=fovy(103))
     model = spec.compile()
     # The camera sits inside the URDF's own wrist-camera mesh (board and lens, placed by the OB15
     # assembly within ~3 mm of this pose): hide it, as a real camera does not see itself.
-    hidden = {model.body(n).id for n in ("right_wrist_camera",)}
+    hidden = {model.body(n).id for n in ("right_wrist_camera", "left_wrist_camera")}
     for g in range(model.ngeom):
         if model.geom_bodyid[g] in hidden:
             model.geom_rgba[g, 3] = 0.0
@@ -89,6 +93,7 @@ def build(urdf: Path):
 
 def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    side = "left" if "--left" in sys.argv else "right"
     root = Path(args[0]) if args and not args[0].isdigit() else Path.home() / ".cache/huggingface/lerobot/Odog16/keys_into_bowl_ob15_depth_rgb"
     want = [int(a) for a in args if a.isdigit()]
     cfg = load_config("configs/ob15_right_arm.yaml")
@@ -102,7 +107,7 @@ def main() -> None:
     col = {n: k for k, n in enumerate(names)}
     frames = pd.concat(pd.read_parquet(p) for p in sorted((root / "data").rglob("*.parquet")))
     state = np.stack(frames["observation.state"].to_numpy())
-    grip = state[:, col["right_arm_gripper.pos"]]
+    grip = state[:, col[f"{side}_arm_gripper.pos"]]
     if not want:  # one frame with the gripper at its lowest value and one at its highest, mid-episode
         want = [int(frames["index"].to_numpy()[np.argmin(grip)]), int(frames["index"].to_numpy()[np.argmax(grip)])]
     ds = LeRobotDataset(f"local/{root.name}", root=root)
@@ -116,8 +121,8 @@ def main() -> None:
 
     for gi in want:
         k = int(np.flatnonzero(frames["index"].to_numpy() == gi)[0])
-        real = (ds[gi]["observation.images.right_wrist"].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-        panels = [("real right_wrist", Image.fromarray(real))]
+        real = (ds[gi][f"observation.images.{side}_wrist"].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+        panels = [(f"real {side}_wrist", Image.fromarray(real))]
         for g_name, g_val in (("open", -2.44), ("closed", 0.0)):
             data.qpos[:] = 0
             for side in ("right", "left"):
@@ -125,17 +130,18 @@ def main() -> None:
                 for n, v in enumerate(np.radians(deg) * dirs[side]):
                     data.qpos[jid(f"{side}_arm_joint_{n + 1}")] = v
             data.qpos[jid("gantry_axis")] = state[k, col["gantry.height_mm"]] / 1000
-            data.qpos[jid("right_pinc_open_gripper")] = g_val
-            data.qpos[jid("left_pinc_open_gripper")] = -2.44
+            other = "left" if side == "right" else "right"
+            data.qpos[jid(f"{side}_pinc_open_gripper")] = g_val
+            data.qpos[jid(f"{other}_pinc_open_gripper")] = -2.44
             for joint, (leader, mul, off) in mimic.items():
                 data.qpos[jid(joint)] = mul * data.qpos[jid(leader)] + off
             mujoco.mj_kinematics(model, data)
             mujoco.mj_camlight(model, data)  # camera poses (mj_kinematics alone leaves them at the origin)
-            for cam in ("wrist_upright", "wrist_flipped"):
+            for cam in (f"{side}_wrist_upright", f"{side}_wrist_flipped"):
                 for h_deg in (103, 50):
                     model.cam(cam).fovy[0] = fovy(h_deg)
                     renderer.update_scene(data, cam)
-                    panels.append((f"{cam.split('_')[1]}, gripper {g_name}, {h_deg} deg H", Image.fromarray(renderer.render())))
+                    panels.append((f"{cam.split('_')[-1]}, gripper {g_name}, {h_deg} deg H", Image.fromarray(renderer.render())))
         cols = 3
         rows = (len(panels) + cols - 1) // cols
         grid = Image.new("RGB", (cols * W, rows * (H + 18)), "white")
@@ -144,7 +150,7 @@ def main() -> None:
             x, y = (i % cols) * W, (i // cols) * (H + 18)
             grid.paste(img, (x, y + 18))
             draw.text((x + 4, y + 3), label, fill=(0, 0, 0), font=font)
-        path = out / f"{root.name}_frame{gi}.png"
+        path = out / f"{root.name}_{side}_frame{gi}.png"
         grid.save(path)
         print(f"{path}: gripper.pos {grip[k]:.0f}")
 

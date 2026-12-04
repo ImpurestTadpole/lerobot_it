@@ -122,14 +122,58 @@ cameras:
   # against the real wrist images (data/wrist_check/wrist_camera_comparison.png): the fingers land
   # where they are, upright. Equivalent on {arm}_arm_link_5: xyz [0.0421, 0, 0.0612], same rpy. The
   # URDF's own {arm}_wrist_camera joint agrees to ~2.5 mm and <1 deg.
+  # Cameras for rendering (icl_taskgen.render). Pose: parent link, xyz (m), rpy (rad); frame x =
+  # optical axis, z = image up. lens: pinhole (fov_h_deg) or fisheye (OpenCV equidistant model,
+  # K and D, applied after a pinhole render).
   right_wrist:
-    parent: "{arm}_pinc_open_base_link"
+    parent: right_pinc_open_base_link
     xyz: [0.0340, 0.0, 0.0612]
     rpy: [0.0, 0.4363, 0.0]
     width: 640
     height: 360
     # Spec 103 deg horizontal / 130 deg diagonal (manufacturer); a buyer reports ~50 deg, but at 50
-    # deg the rendered pads are about twice their real size, at 103 they match. The lens is wide angle
-    # with visible barrel distortion that a pinhole render does not reproduce near the edges.
+    # deg the rendered pads are about twice their real size, at 103 they match.
     fov_h_deg: 103
+    # PLACEHOLDER until scripts/calibrate_wrist.py has checkerboard photos: an ideal equidistant
+    # fisheye (D = 0) whose focal length puts the spec's 103 deg across the 640 px width
+    # (f = 320 / radians(51.5) = 356 px). The real lens shows barrel distortion of this kind.
+    lens:
+      model: fisheye
+      K: [[356.0, 0.0, 320.0], [0.0, 356.0, 180.0], [0.0, 0.0, 1.0]]
+      D: [0.0, 0.0, 0.0, 0.0]
+  # The left gripper's camera: the right one mirrored across the robot's centreline, which is the
+  # same numbers in its own gripper frame (the pose lies on the gripper's centre plane, y = 0; the
+  # URDF's two wrist camera joints agree). Checked against real left-wrist frames of
+  # block_passing_gv (11199 open, 10980 closed).
+  left_wrist:
+    parent: left_pinc_open_base_link
+    xyz: [0.0340, 0.0, 0.0612]
+    rpy: [0.0, 0.4363, 0.0]
+    width: 640
+    height: 360
+    fov_h_deg: 103
+    lens:
+      model: fisheye
+      K: [[356.0, 0.0, 320.0], [0.0, 356.0, 180.0], [0.0, 0.0, 1.0]]
+      D: [0.0, 0.0, 0.0, 0.0]
+  # PLACEHOLDER head camera (D435i colour) until the head intrinsics and AprilTag pose arrive: the
+  # Jetson URDF's head_camera link (camera pitch fix 2026-12-02) at the hold pose's head angles, the
+  # D435i's nominal colour field of view, no distortion. The overlay test showed this model is off.
+  head:
+    parent: head_camera
+    xyz: [0.0, 0.0, 0.0]
+    rpy: [0.0, 0.0, 0.0]
+    width: 640
+    height: 360
+    fov_h_deg: 69
+    lens: {model: pinhole}
+    # head_pan/head_tilt.pos (LeRobot degrees) -> URDF radians: the Jetson head driver's directions.
+    head_directions: [1, -1]
 
+pads:
+  # The PincOpen TPU finger pads (assets/pincopen_pad_*.stl, scripts/make_pad_meshes.py) replace the
+  # sim finger visuals; yellow, with a small per-episode colour jitter.
+  right_finger_mesh: assets/pincopen_pad_right.stl
+  left_finger_mesh: assets/pincopen_pad_left.stl
+  rgba: [0.98, 0.78, 0.12, 1.0]
+  colour_jitter: 0.06

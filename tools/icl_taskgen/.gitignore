@@ -4,3 +4,6 @@ third_party/
 data/
 *.spheres.json
 __pycache__/
+
+# The PincOpen pad meshes the renderer needs (the repo root ignores *.stl).
+!assets/*.stl
