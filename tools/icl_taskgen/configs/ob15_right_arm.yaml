@@ -75,6 +75,14 @@ hold:
   # Template yields, 40 scenes each: 208/280 at 3 mm, 176/280 at 35 mm (stacking carries go out of
   # reach as the arm comes down).
   lift_mm_future: 35
+  # Lift per task (run_ob15_templates.py; exports record theirs in meta/ob15_hold.json). mix: sim
+  # that mixes with the existing recordings (made at 3 mm). future: data for recordings to come, the
+  # reach-best 35 mm, but stacking at 25 (Owen: 3-25 mm; stack 35/40 at 3 mm, 14/40 at 35 mm).
+  task_lifts_mm:
+    mix: 3
+    future:
+      default: 35
+      stack: 25
   head_pan_deg: 16
   head_tilt_deg: 31
   # The other arm, URDF radians (joint_1..5): the stow pose of ob15_mission (mission_node.py,

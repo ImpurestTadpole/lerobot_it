@@ -516,6 +516,9 @@ class WaypointSpec:
     speed_scale: float = 1.0
     task: str = "Move the gripper through the waypoints."
     gripper_start: float = 1.0
+    # Per waypoint, more poses to try in turn when the first cannot be planned to (same role: an
+    # instance's waypoint may land anywhere in its tolerance band).
+    alternatives: list[list[bp.Pose]] | None = None
 
 
 def waypoints(
@@ -538,14 +541,32 @@ def waypoints(
         ids = [i for i, s in enumerate(specs) if k < len(s.waypoints) and not results[i].stage]
         if not ids:
             break
-        planned = bp.plan(device, uploaded, [
-            bp.PlanProblem(specs[i].world, q[i], specs[i].waypoints[k]) for i in ids
-        ], motion.plan)
-        for n, i in enumerate(ids):
-            if planned.failures[n] is not None:
-                results[i].stage, results[i].reason = f"waypoint {k}", str(planned.failures[n])
+        target = {i: specs[i].waypoints[k] for i in ids}
+        paths: dict[int, object] = {}
+        tries = [ids]
+        alt = 0
+        while tries[-1]:
+            batch = tries[-1]
+            planned = bp.plan(device, uploaded, [bp.PlanProblem(specs[i].world, q[i], target[i]) for i in batch],
+                              motion.plan)
+            again = []
+            for n, i in enumerate(batch):
+                if planned.failures[n] is None:
+                    paths[i] = planned.best(n)
+                    continue
+                options = (specs[i].alternatives or [[]] * len(specs[i].waypoints))[k]
+                if alt < len(options):
+                    target[i] = options[alt]
+                    again.append(i)
+                else:
+                    results[i].stage, results[i].reason = f"waypoint {k}", str(planned.failures[n])
+            alt += 1
+            tries.append(again)
+        for i in ids:
+            if i not in paths:
                 continue
-            seg = _timed(robot, planned.best(n), dt, specs[i].speed_scale, grip[i])
+            specs[i].waypoints[k] = target[i]  # the pose actually reached
+            seg = _timed(robot, paths[i], dt, specs[i].speed_scale, grip[i])
             segs[i].append(seg)
             q[i] = seg.positions[-1]
             g = specs[i].gripper_after[k]

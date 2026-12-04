@@ -1,0 +1,63 @@
+# icl_taskgen
+
+Paired, randomized OB15 episodes for in-context imitation learning, planned with
+[batchplan](https://github.com/natsuku-lab/batchplan) (`batches==0.16.0`) and rendered in MuJoCo.
+Plan: `docs/plans/icl_taskgen_batchplan.md`. Its own uv project: batchplan is not a LeRobot dependency.
+
+```bash
+cd tools/icl_taskgen
+bash fetch_batchplan.sh        # batchplan's source at the pinned tag (assets, validate/replay scripts)
+uv sync                        # Python 3.12; lerobot from ../.. (editable)
+env -u PYTHONPATH uv run pytest -q tests   # ROS Humble's PYTHONPATH breaks pytest plugins
+```
+
+## Pieces
+
+| Module | What |
+|---|---|
+| `icl_taskgen/robot.py` | The OB15 from the Jetson's `ob15.xacro`, one arm free; TCP at the PincOpen fingertips; LeRobot degrees <-> URDF radians (driver directions); calibration joint limits; MoveIt velocity/acceleration limits; SRDF; collision spheres (cached); `check_pairs` |
+| `icl_taskgen/scenes.py` | Reach maps (collision-free top-down and tilted IK at the pick's heights, cached) and the scene sampler (task objects on reachable cells, turned to be graspable) |
+| `icl_taskgen/sampling.py` | Hand poses, waypoints and spots inside the reach map |
+| `icl_taskgen/templates.py` | Programs from `plan` + `follow` (batchplan's `pick` fails on 5-DOF arms): `pick_lift`, `pick_place` (also stacking), `push`, `waypoints` (reach_above, touch_seq, random_waypoints) |
+| `icl_taskgen/pairs.py` | Step 5: template instances (object-relative parameters, a unique task string) realised in K worlds |
+| `icl_taskgen/augment.py` | Step 6: recoveries (perturb the first free-space path, replan back), gripper flips |
+| `icl_taskgen/render.py` | Step 8: MuJoCo replay (CPU via Mesa llvmpipe): TPU pads, wrist cameras from CAD with a fisheye lens, placeholder head camera, objects |
+
+Main scripts: `run_ob15_templates.py` (yields per template, `--future` per-task lifts, `--no-export`),
+`run_pairs.py` (Steps 5-6, scratch exports), `replay_render.py --workers 8` (Step 8),
+`calibrate_wrist.py` (lens from checkerboard photos), `probe_*.py` (checks against real recordings).
+
+## Lifts (config `hold.task_lifts_mm`, recorded per export in `meta/ob15_hold.json`)
+
+- `mix`: 3 mm, the existing recordings' hold: for sim that mixes with them.
+- `future`: 35 mm (most reachable table for whole picks: 0.045 m2 against 0.032 at 0 mm), stacking
+  at 25 mm (stacking falls to 14/40 at 35 mm; Owen: 3-25 mm).
+
+## Final mix (plan)
+
+random_waypoints is the largest share: the most varied motions, the instance programs closest to
+Instant Policy's pseudo-demos. The named templates share the rest by how task-like they are.
+
+| Template | Share | Yield at 3 mm (40-120 scenes) | Instances for 5,000 nominal episodes (K = 5) |
+|---|---|---|---|
+| random_waypoints | 40% | 0.97 | 2,000 / (5 x 0.97) = 412 |
+| pick_place_rel | 15% | 0.63 | 750 / (5 x 0.63) = 238 |
+| pick_lift | 12% | 0.97 | 600 / (5 x 0.97) = 124 |
+| push | 10% | 0.70 | 500 / (5 x 0.70) = 143 |
+| stack | 8% | 0.88 | 400 / (5 x 0.88) = 91 |
+| touch_seq | 8% | 0.83 | 400 / (5 x 0.83) = 97 |
+| reach_above | 7% | 0.85 | 350 / (5 x 0.85) = 83 |
+
+On top: recoveries (~30% of nominal episodes are perturbed; 13-28% replan per template) and gripper
+flips (~10% of nominal episodes, in place). About 6,250 episodes in all; at ~180 frames an episode
+and 32 ms a frame (8 CPU workers, three cameras) about 10 h of rendering. `place_into` (containers)
+is not built yet; when it is, it takes ~4% from pick_place_rel.
+
+## Open before any OB15 data
+
+Joints 1 and 5 and the head's directions (RViz check); the URDF does not match the robot in some
+recorded poses (gantry vs links 2 and 4, link_1 vs link_3/link_4: shoulder-pan axis measurement);
+gripper gaps, reference length and TCP (the TPU pad may put it ~9 mm further out); table distance;
+head intrinsics and pose (AprilTag); wrist lens (checkerboard photos); the FK check
+(`fk_check` in the config). Exports are batchplan's layout (URDF joints); Step 7 maps them to
+`ob15_arms`.

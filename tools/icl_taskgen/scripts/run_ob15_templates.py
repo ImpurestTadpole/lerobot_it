@@ -11,6 +11,7 @@ until the config's gripper widths are measured.
 """
 
 import collections
+import re
 import shutil
 import sys
 import time
@@ -19,63 +20,17 @@ from pathlib import Path
 import numpy as np
 
 import batchplan as bp
-from icl_taskgen.robot import load
+import json
+
+from icl_taskgen.robot import load, load_config
 from icl_taskgen.scenes import SceneOptions, Table, _graspable_yaw, cached_reach_map, down_quat, sample_scene, yaw_quat
 from icl_taskgen.templates import PickSpec, PlaceSpec, PushSpec, WaypointSpec, pick_lift, pick_place, push, waypoints
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-LOADED_GAP = 0.06  # m, stand-in for the PincOpen's measured open gap
-# The recordings' table (scripts/probe_real_fk.py: top z 0.597-0.623 in base_link), reached from the
-# robot's front edge out. The reach map's heights bound every hand target above it.
-TABLE = Table(top_z=0.59, x=(0.0, 0.45), y=(-0.40, 0.10))
-REACH_HEIGHTS = (0.015, 0.05, 0.08)
-COLOUR_NAMES = ["red", "blue", "yellow", "green", "purple", "orange"]
-ALL = ["reach_above", "touch_seq", "random_waypoints", "pick_lift", "pick_place_rel", "stack", "push"]
-
-
-def name_of(o) -> str:
-    from icl_taskgen.scenes import COLOURS
-
-    return f"{COLOUR_NAMES[COLOURS.index(o.colour)]} {'block' if o.shape == 'box' else 'cylinder'}"
-
-
-def hand_over(reach, rng, o, height: float, jitter: float = 0.0) -> bp.Pose:
-    """A fingers-down hand pose `height` above object `o`'s top, at a yaw the arm reaches there. The
-    height is clamped into the reach map's band above the table (tall objects get a lower hover)."""
-    xy = np.asarray(o.pose.position[:2]) + rng.uniform(-jitter, jitter, 2)
-    yaws = reach.reachable_yaws(float(xy[0]), float(xy[1]))
-    yaw = float(rng.choice(yaws)) if len(yaws) else float(rng.uniform(-np.pi / 2, np.pi / 2))
-    top = o.pose.position[2] + o.size[-1]
-    z = min(top + height, reach.table.top_z + max(reach.heights) + 0.01)
-    return bp.Pose((float(xy[0]), float(xy[1]), float(max(z, top + 0.01))), down_quat(yaw))
-
-
-def reachable_point(reach, rng, height: tuple[float, float]) -> bp.Pose:
-    """A fingers-down hand pose over a reachable cell, `height` above the table, at a reachable yaw."""
-    cells = np.argwhere(reach.reachable())
-    i, j = cells[rng.integers(len(cells))]
-    xy = np.array([reach.xs[i], reach.ys[j]]) + rng.uniform(-0.5, 0.5, 2) * reach.cell
-    yaws = reach.reachable_yaws(float(xy[0]), float(xy[1]))
-    yaw = float(rng.choice(yaws)) if len(yaws) else 0.0
-    return bp.Pose((float(xy[0]), float(xy[1]), float(reach.table.top_z + rng.uniform(*height))), down_quat(yaw))
-
-
-def is_reachable(reach, xy) -> bool:
-    i = int(np.round((xy[0] - reach.xs[0]) / reach.cell))
-    j = int(np.round((xy[1] - reach.ys[0]) / reach.cell))
-    r = reach.reachable()
-    return 0 <= i < r.shape[0] and 0 <= j < r.shape[1] and bool(r[i, j])
-
-
-def reachable_spot(reach, rng, avoid, min_gap: float):
-    """A reachable table cell centre at least `min_gap` from every (x, y, radius) in `avoid`."""
-    cells = np.argwhere(reach.reachable())
-    for _ in range(200):
-        i, j = cells[rng.integers(len(cells))]
-        xy = np.array([reach.xs[i], reach.ys[j]]) + rng.uniform(-0.5, 0.5, 2) * reach.cell
-        if all(np.hypot(*(xy - a[:2])) >= a[2] + min_gap for a in avoid):
-            return xy
-    return None
+from icl_taskgen.sampling import (  # noqa: E402
+    ALL, COLOUR_NAMES, LOADED_GAP, REACH_HEIGHTS, TABLE, hand_over, is_reachable, name_of, reachable_point,
+    reachable_spot, waypoint_candidates, yaw_of,
+)
 
 
 def build(tpl, arm, reach, rng, n):
@@ -106,11 +61,16 @@ def build(tpl, arm, reach, rng, n):
                                 "Move the gripper above the " + ", then the ".join(name_of(o) for o in order) + ".")
         elif tpl == "random_waypoints":
             k = int(rng.integers(2, 7))
-            # Waypoints over reachable cells, inside the map's height band (not around any object:
-            # distractors may lie out of reach).
-            poses = [reachable_point(reach, rng, (min(REACH_HEIGHTS) + 0.01, max(REACH_HEIGHTS) + 0.03)) for _ in range(k)]
+            # Waypoints over reachable cells inside the map's height band, clear of every object's
+            # top, each with two alternatives; yaw kept close to the previous waypoint's.
+            chosen_wp, alts, prev = [], [], None
+            for _ in range(k):
+                cands = waypoint_candidates(reach, rng, scene, prev, 3)
+                chosen_wp.append(cands[0])
+                alts.append(cands[1:])
+                prev = cands[0]
             grip = [float(rng.integers(0, 2)) if rng.random() < 0.3 else None for _ in range(k)]
-            spec = WaypointSpec(i, q0, poses, grip, speed, f"Follow the {k} waypoints.")
+            spec = WaypointSpec(i, q0, chosen_wp, grip, speed, f"Follow the {k} waypoints.", alternatives=alts)
         elif tpl == "pick_lift":
             spec = PickSpec(i, scene.index(a.name), 0, q0, approach=0.05, lift=0.05, speed_scale=speed,
                             task=f"Pick up the {name_of(a)}.")
@@ -160,26 +120,46 @@ def main() -> None:
     n = int(args[0]) if args and args[0].isdigit() else 40
     if "--lift-mm" in args:
         args = [a for k, a in enumerate(args) if k != args.index("--lift-mm") + 1]
+    args = [a for a in args if not a.startswith("--")]
     chosen = [a for a in args if a in ALL] or ALL
     # --no-export: measure yields only, write no dataset.
-    # --lift-mm N: the hold lift (default the config's, the recordings' 3 mm, for sim that mixes with
-    # the real data; the reach-best lift for data meant to go with future recordings).
-    lift = float(sys.argv[sys.argv.index("--lift-mm") + 1]) if "--lift-mm" in sys.argv else None
-    arm = load("configs/ob15_right_arm.yaml", lift_mm=lift)
-    print(f"hold lift {1000 * arm.lift_m:.0f} mm")
-    device = arm.device()
-    motion = arm.motion
-    cfg = arm.cfg["gripper"]
-    gap = LOADED_GAP if cfg["open_mm"] is None else cfg["open_mm"] / 1000
-    closed = 0.0 if cfg["closed_mm"] is None else cfg["closed_mm"] / 1000
-    hand = arm.robot.gripper(0, bp.GripperCalibration(gap, closed, {f"{arm.arm}_pinc_open_gripper": cfg["urdf_closed"]}))
-    t = time.perf_counter()
-    reach = cached_reach_map(arm, TABLE, heights=REACH_HEIGHTS, yaws=8, ik=motion.goal_ik, device=device,
-                             pitches=motion.grasp_pitches)
-    print(f"reach map: {reach.area_m2():.3f} m² ({time.perf_counter() - t:.0f} s, cached under data/cache)")
+    # Lifts: --lift-mm N for every template; --future for each template's future-recording lift
+    # (config hold.task_lifts_mm.future); otherwise hold.task_lifts_mm.mix (the recordings' 3 mm), for
+    # sim that mixes with the existing data.
+    cfg_all = load_config("configs/ob15_right_arm.yaml")
+    lifts = cfg_all["hold"]["task_lifts_mm"]
+
+    def lift_for(tpl: str) -> float:
+        if "--lift-mm" in sys.argv:
+            return float(sys.argv[sys.argv.index("--lift-mm") + 1])
+        if "--future" in sys.argv:
+            return float(lifts["future"].get(tpl, lifts["future"]["default"]))
+        return float(lifts["mix"])
+
+    setups = {}
+
+    def setup(lift_mm: float):
+        """Robot, device, motion, hand and reach map for a lift (built once per lift)."""
+        if lift_mm not in setups:
+            arm = load(cfg_all, lift_mm=lift_mm)
+            device = arm.device()
+            motion = arm.motion
+            g = arm.cfg["gripper"]
+            gap = LOADED_GAP if g["open_mm"] is None else g["open_mm"] / 1000
+            closed = 0.0 if g["closed_mm"] is None else g["closed_mm"] / 1000
+            hand = arm.robot.gripper(0, bp.GripperCalibration(gap, closed, {f"{arm.arm}_pinc_open_gripper": g["urdf_closed"]}))
+            t = time.perf_counter()
+            reach = cached_reach_map(arm, TABLE, heights=REACH_HEIGHTS, yaws=8, ik=motion.goal_ik, device=device,
+                                     pitches=motion.grasp_pitches)
+            print(f"lift {lift_mm:.0f} mm: reach map {reach.area_m2():.3f} m2 ({time.perf_counter() - t:.0f} s, cached)")
+            setups[lift_mm] = (arm, device, motion, hand, reach)
+        return setups[lift_mm]
+
     rng = np.random.default_rng(0)
     summary = []
     for tpl in chosen:
+        lift_mm = lift_for(tpl)
+        arm, device, motion, hand, reach = setup(lift_mm)
         worlds, specs = build(tpl, arm, reach, rng, n)
         t = time.perf_counter()
         if tpl in ("reach_above", "touch_seq", "random_waypoints"):
@@ -194,16 +174,30 @@ def main() -> None:
         done = [r for r in results if r.demo is not None]
         fails = collections.Counter(r.stage.split(" ")[0] for r in results if r.demo is None)
         dur = [r.demo.trajectory.duration for r in done]
-        print(f"{tpl:17s} {len(done):3d}/{n} in {took:5.1f} s; episodes {np.median(dur) if dur else 0:.1f} s median; "
+        print(f"{tpl:17s} (lift {lift_mm:.0f} mm) {len(done):3d}/{n} in {took:5.1f} s; episodes {np.median(dur) if dur else 0:.1f} s median; "
               f"failures {dict(fails)}")
-        for r in [r for r in results if r.demo is None][:2]:
-            print(f"    e.g. {r.stage}: {r.reason[:140]}")
+        # Every failure by stage and kind: the failure class, and for collisions what collided.
+        kinds = collections.Counter()
+        for r in results:
+            if r.demo is not None:
+                continue
+            kind = r.reason.split("(")[0]
+            pairs = re.findall(r'links=\("([^"]+)", "([^"]+)"\)|link="([^"]+)", obstacle=(\d+)', r.reason)
+            what = ", ".join(f"{a}/{b}" if a else f"{c}/obstacle {o}" for a, b, c, o in pairs[:2])
+            kinds[f"{r.stage.split()[0]}: {kind}{' [' + what + ']' if what else ''}"] += 1
+        for k, v in kinds.most_common(12):
+            print(f"    {v:3d}  {k}")
         summary.append((tpl, len(done), n))
         if done and "--no-export" not in sys.argv:
             out = Path(f"data/ob15_{tpl}")
             if out.exists():
                 shutil.rmtree(out)
             bp.lerobot.export(str(out), arm.robot, worlds, [r.demo for r in done], bp.lerobot.ExportOptions(robot_type="ob15"))
+            # The hold pose these episodes were made at (as ob15_arms' hold_from records it).
+            hold = {"lift_mm": lift_mm, "head_pan_deg": cfg_all["hold"]["head_pan_deg"],
+                    "head_tilt_deg": cfg_all["hold"]["head_tilt_deg"], "other_arm_rest_urdf": cfg_all["hold"]["other_arm_rest"],
+                    "template": tpl, "lift_use": "future" if "--future" in sys.argv else "mix"}
+            (out / "meta/ob15_hold.json").write_text(json.dumps(hold, indent=2))
             ds = LeRobotDataset(f"local/ob15_{tpl}", root=out)
             print(f"    exported {ds.num_episodes} episodes / {ds.num_frames} frames, e.g. '{done[0].demo.task}'")
     total = sum(d for _, d, _ in summary)

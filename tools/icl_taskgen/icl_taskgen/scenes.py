@@ -106,7 +106,11 @@ def reach_map(
                 for x in xs for y in ys for a in yaw_list
             ]
             result = bp.solve_ik(device, worlds, problems, ik)
-            ok_p &= np.asarray(result.success).any(axis=1).reshape(len(xs), len(ys), len(yaw_list))
+            # A seed counts only if it is also collision-free (self and table): IK converging into
+            # self-collision made plans fail with GoalCollides at "reachable" cells.
+            free = (np.asarray(result.self_clearance) >= 0) & (np.asarray(result.world_clearance) >= 0)
+            hit = np.asarray(result.success) & free
+            ok_p &= hit.any(axis=1).reshape(len(xs), len(ys), len(yaw_list))
         ok |= ok_p
     return ReachMap(table, arm.lift_m, xs, ys, yaw_list, ok, tuple(heights))
 
@@ -120,7 +124,7 @@ def cached_reach_map(arm: Ob15Arm, table: Table, **kwargs) -> ReachMap:
     from .robot import CACHE
 
     ik = kwargs.get("ik", OB15_MOTION.goal_ik)
-    key = json.dumps([arm.cfg, arm.lift_m, [table.top_z, list(table.x), list(table.y), table.thickness],
+    key = json.dumps(["v2: collision-free seeds only", arm.cfg, arm.lift_m, [table.top_z, list(table.x), list(table.y), table.thickness],
                       {k: v for k, v in kwargs.items() if k not in ("ik", "device")}, repr(ik)],
                      sort_keys=True, default=str)
     path = CACHE / f"reach-{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz"
