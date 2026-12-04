@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
-from icl_taskgen.robot import load, load_config
+from icl_taskgen.robot import load, load_config, unit_scales
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 ARM_OPTIONS = {  # LeRobot -> URDF direction per joint 1..5, and the colour drawn
@@ -124,12 +124,13 @@ def main() -> None:
         dz = state[k, col["gantry.height_mm"]] / 1000 - lift0  # arm moves with the lift, the head does not
         panels = []
         for pan_dir, tilt_dir in HEAD_OPTIONS:
-            cam = camera_in_base(chain, pan_dir * np.radians(state[k, col["head_pan.pos"]]),
-                                 tilt_dir * np.radians(state[k, col["head_tilt.pos"]]))
+            hsc = unit_scales(cfg)["head"]
+            cam = camera_in_base(chain, pan_dir * np.radians(state[k, col["head_pan.pos"]] * hsc[0]),
+                                 tilt_dir * np.radians(state[k, col["head_tilt.pos"]] * hsc[1]))
             panel = Image.fromarray(img.copy())
             draw = ImageDraw.Draw(panel)
             for label, (dirs, colour) in ARM_OPTIONS.items():
-                q = (np.radians(deg[k]) * np.asarray(dirs)).astype(np.float32)
+                q = (np.radians(deg[k] * arm.deg_per_unit) * np.asarray(dirs)).astype(np.float32)
                 pts = [np.asarray(arm.robot.link_pose(q, link).position, dtype=np.float64) for link in LINKS]
                 pts.append(np.asarray(arm.robot.ee_pose(q, 0).position, dtype=np.float64))
                 pts = np.array(pts) - (0, 0, dz)

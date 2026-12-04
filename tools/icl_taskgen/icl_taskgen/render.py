@@ -373,10 +373,10 @@ def frames_from_export(root: Path, episode: int, hold: dict, other_arm_rest: lis
     meta = json.loads((root / "meta/batchplan.json").read_text())
     carried = meta["episodes"][episode].get("carried_obstacle")
     holding = {arm: int(carried)} if carried is not None and carried >= 0 else None
-    head_dirs = hold.get("head_directions", [1, -1])
-    base = {"gantry_axis": float(hold["lift_mm"]) / 1000.0,
-            "head_pan_joint": head_dirs[0] * np.radians(hold["head_pan_deg"]),
-            "head_tilt_joint": head_dirs[1] * np.radians(hold["head_tilt_deg"])}
+    from .robot import head_to_urdf
+
+    pan, tilt = head_to_urdf(hold["_cfg"], hold["head_pan_pos"], hold["head_tilt_pos"])
+    base = {"gantry_axis": float(hold["lift_mm"]) / 1000.0, "head_pan_joint": pan, "head_tilt_joint": tilt}
     base.update({f"{other}_arm_joint_{k + 1}": float(v) for k, v in enumerate(other_arm_rest)})
     out = []
     for s, e in zip(state, env):

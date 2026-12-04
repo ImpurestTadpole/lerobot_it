@@ -35,7 +35,7 @@ for root in roots:
     for d1 in (1, -1):
         for d5 in (1, -1):
             dirs = base * np.array([d1, 1, 1, 1, d5])
-            q = np.clip(np.radians(deg) * dirs, lo, hi).astype(np.float32)
+            q = np.clip(np.radians(deg * arm.deg_per_unit) * dirs, lo, hi).astype(np.float32)
             hits = device.contacts(worlds, [0] * len(q), q, 0.0)
             bad = np.mean([len(h) > 0 for h in hits])
             print(f"   j1 {d1:+d}, j5 {d5:+d}: {bad:.1%} of real frames self-colliding")

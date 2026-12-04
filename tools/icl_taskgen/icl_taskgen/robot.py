@@ -23,7 +23,52 @@ ARM_JOINTS = [f"arm_joint_{k}" for k in range(1, 6)]
 
 
 def load_config(path: str | Path) -> dict:
-    return yaml.safe_load(Path(path).read_text())
+    cfg = yaml.safe_load(Path(path).read_text())
+    cfg["_path"] = str(Path(path).resolve())
+    return cfg
+
+
+JOINT_KEYS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+
+
+def unit_scales(cfg: dict) -> dict[str, np.ndarray]:
+    """Degrees per LeRobot .pos unit: per arm (joints 1-5) and for the head ("head": pan, tilt).
+
+    config mapping.units: "normalized" (LeRobot's default, use_degrees=False: -100..100 across each
+    joint's calibrated range, zero at its middle; every OB15 recording peaks at exactly 100, so they
+    are in these units) gives half the calibrated range / 100 from mapping.calibration; "degrees"
+    gives 1 (recordings made with use_degrees=True)."""
+    import json
+
+    m = cfg["mapping"]
+    if m.get("units", "normalized") == "degrees":
+        one = np.ones(5)
+        return {"right": one, "left": one, "head": np.ones(2)}
+    cal_path = Path(m["calibration"])
+    if not cal_path.is_absolute():
+        cal_path = Path(cfg.get("_path", ROOT / "configs/x")).parent / cal_path
+    cal = json.loads(cal_path.read_text())
+
+    def half(key: str) -> float:
+        c = cal[key]
+        return (c["range_max"] - c["range_min"]) / 2 * 360.0 / 4095.0 / 100.0
+
+    return {side: np.array([half(f"{side}_arm_{j}") for j in JOINT_KEYS]) for side in ("right", "left")} | {
+        "head": np.array([half("head_pan"), half("head_tilt")])}
+
+
+def head_to_urdf(cfg: dict, pan_pos: float, tilt_pos: float) -> tuple[float, float]:
+    """LeRobot head_pan/head_tilt .pos -> URDF head_pan_joint/head_tilt_joint radians (directions
+    from cameras.head.head_directions, the head driver's, unverified)."""
+    sc = unit_scales(cfg)["head"]
+    d = cfg["cameras"]["head"].get("head_directions", [1, -1])
+    return float(d[0] * np.radians(pan_pos * sc[0])), float(d[1] * np.radians(tilt_pos * sc[1]))
+
+
+def pos_to_urdf(cfg: dict, side: str, pos: np.ndarray) -> np.ndarray:
+    """An arm's LeRobot .pos values (..., 5) -> URDF radians, for either arm."""
+    d = np.asarray(cfg["mapping"][side]["directions"], dtype=np.float64)
+    return np.radians(np.asarray(pos, dtype=np.float64) * unit_scales(cfg)[side]) * d
 
 
 def expand_xacro(cfg: dict) -> Path:
@@ -99,12 +144,18 @@ class Ob15Arm:
     def directions(self) -> np.ndarray:
         return np.asarray(self.cfg["mapping"][self.arm]["directions"], dtype=np.float64)
 
-    def urdf_to_lerobot(self, q: np.ndarray) -> np.ndarray:
-        """URDF radians (..., 5) -> LeRobot degrees (..., 5), this arm's joint order."""
-        return np.degrees(np.asarray(q, dtype=np.float64) * self.directions)
+    @property
+    def deg_per_unit(self) -> np.ndarray:
+        """Degrees per LeRobot .pos unit, this arm's joints 1-5 (see unit_scales)."""
+        return unit_scales(self.cfg)[self.arm]
 
-    def lerobot_to_urdf(self, deg: np.ndarray) -> np.ndarray:
-        return np.radians(np.asarray(deg, dtype=np.float64)) * self.directions
+    def urdf_to_lerobot(self, q: np.ndarray) -> np.ndarray:
+        """URDF radians (..., 5) -> LeRobot .pos values (..., 5) in the recordings' units."""
+        return np.degrees(np.asarray(q, dtype=np.float64) * self.directions) / self.deg_per_unit
+
+    def lerobot_to_urdf(self, pos: np.ndarray) -> np.ndarray:
+        """LeRobot .pos values (..., 5) in the recordings' units -> URDF radians."""
+        return np.radians(np.asarray(pos, dtype=np.float64) * self.deg_per_unit) * self.directions
 
     def gripper_to_lerobot(self, opening: np.ndarray) -> np.ndarray:
         """batchplan's gripper channel (1 open, 0 closed) -> LeRobot gripper.pos (0-100), linear
@@ -134,8 +185,8 @@ def load(config: str | Path | dict, lift_mm: float | None = None, refit: bool = 
     lift_m = float(lift_mm) / 1000.0
 
     locked = {"gantry_axis": lift_m}
-    locked["head_pan_joint"] = np.radians(hold["head_pan_deg"] or 0.0)
-    locked["head_tilt_joint"] = np.radians(hold["head_tilt_deg"] or 0.0)
+    locked["head_pan_joint"], locked["head_tilt_joint"] = head_to_urdf(cfg, hold["head_pan_pos"] or 0.0,
+                                                                    hold["head_tilt_pos"] or 0.0)
     for name, q in zip(ARM_JOINTS, hold["other_arm_rest"]):
         locked[f"{other}_{name}"] = float(q)
     for k, q in enumerate(hold["wheels"], start=1):

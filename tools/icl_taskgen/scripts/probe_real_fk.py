@@ -42,7 +42,7 @@ if "--signs" in sys.argv:
     for d3 in (1, -1):
         for d4 in (1, -1):
             dirs = BASE_DIRS * np.array([1, 1, d3, d4, 1])  # flips relative to the config
-            qv = np.clip(np.radians(state[:, arm_cols]) * dirs, lo, hi).astype(np.float32)
+            qv = np.clip(np.radians(state[:, arm_cols] * arm.deg_per_unit) * dirs, lo, hi).astype(np.float32)
             ps = [arm.robot.ee_pose(qq, 0) for qq in qv]
             z = np.array([np.asarray(pp.position)[2] for pp in ps]) - lift / 1000.0
             fz = np.array([np.asarray(pp.mul_pose(type(pp)((0, 0, 1), (0, 0, 0, 1))).position)[2] - np.asarray(pp.position)[2] for pp in ps])

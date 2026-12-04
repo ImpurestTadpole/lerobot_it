@@ -35,7 +35,7 @@ print(f"{m.nmesh} meshes, {total:,} triangles; largest:")
 for name, f in sorted(faces, key=lambda x: -x[1])[:10]:
     print(f"   {f:9,d}  {name}")
 
-hold = dict(cfg["hold"], head_directions=cfg["cameras"]["head"].get("head_directions", [1, -1]))
+hold = dict(cfg["hold"], _cfg=cfg)
 frames, _ = frames_from_export(export, episode, hold, cfg["hold"]["other_arm_rest"], arm=cfg["robot"]["arm"])
 frames = frames[:n]
 r.new_episode()

@@ -16,7 +16,7 @@ from icl_taskgen.robot import expand_xacro, load_config
 export = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/ob15_pick_lift")
 episodes = [int(a) for a in sys.argv[2:]] or [0, 1, 2, 3]
 cfg = load_config("configs/ob15_right_arm.yaml")
-hold = dict(cfg["hold"], head_directions=cfg["cameras"]["head"].get("head_directions", [1, -1]))
+hold = dict(cfg["hold"], _cfg=cfg)
 r = SceneRenderer(cfg, expand_xacro(cfg), cameras=["right_wrist"])
 r.new_episode()
 m, d = r.model, r.data

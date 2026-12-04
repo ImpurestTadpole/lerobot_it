@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
-from icl_taskgen.robot import load, load_config
+from icl_taskgen.robot import load, load_config, pos_to_urdf
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 CAM_POS = (0.0340, 0.0, 0.0612)  # m, right_pinc_open_base_link
@@ -125,10 +125,10 @@ def main() -> None:
         panels = [(f"real {side}_wrist", Image.fromarray(real))]
         for g_name, g_val in (("open", -2.44), ("closed", 0.0)):
             data.qpos[:] = 0
-            for side in ("right", "left"):
-                deg = state[k, [col[f"{side}_arm_{j}.pos"] for j in JOINTS]]
-                for n, v in enumerate(np.radians(deg) * dirs[side]):
-                    data.qpos[jid(f"{side}_arm_joint_{n + 1}")] = v
+            for a in ("right", "left"):  # not `side`: that is the camera's arm
+                pos = state[k, [col[f"{a}_arm_{j}.pos"] for j in JOINTS]]
+                for n, v in enumerate(pos_to_urdf(cfg, a, pos)):
+                    data.qpos[jid(f"{a}_arm_joint_{n + 1}")] = v
             data.qpos[jid("gantry_axis")] = state[k, col["gantry.height_mm"]] / 1000
             other = "left" if side == "right" else "right"
             data.qpos[jid(f"{side}_pinc_open_gripper")] = g_val

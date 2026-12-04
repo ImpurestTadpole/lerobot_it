@@ -84,6 +84,7 @@ def reach_map(
     device: bp.Device | None = None,
     ik: bp.IkOptions = OB15_MOTION.goal_ik,
     pitches: tuple[float, ...] = (0.0,),
+    collision_free: bool = True,
 ) -> ReachMap:
     """IK for a top-down hand at each of `heights` above every cell of the table (a pick passes
     from its grasp up to its approach point), at `yaws` yaws over half a turn (a parallel gripper
@@ -109,6 +110,8 @@ def reach_map(
             # A seed counts only if it is also collision-free (self and table): IK converging into
             # self-collision made plans fail with GoalCollides at "reachable" cells.
             free = (np.asarray(result.self_clearance) >= 0) & (np.asarray(result.world_clearance) >= 0)
+            if not collision_free:  # the old rule, kept for comparisons: any converged seed
+                free = np.ones_like(free)
             hit = np.asarray(result.success) & free
             ok_p &= hit.any(axis=1).reshape(len(xs), len(ys), len(yaw_list))
         ok |= ok_p

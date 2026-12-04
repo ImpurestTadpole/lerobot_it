@@ -28,31 +28,18 @@ robot:
     "{arm}_arm_link_2": 0.008
     "{arm}_arm_link_3": 0.008
   # Ignored pairs whose meshes can meet within the limits (scripts/unignore_meeting_pairs.py):
-  # checked, so planning keeps them apart (needed before any two-arm work). Of the 20 it found, two
-  # stay ignored: imu - lidar (both fixed to base_link, mounted touching: no motion can make them
-  # collide, and checking them makes every configuration self-colliding), and right_arm_link_1 -
-  # right_arm_link_3 (their exact meshes touch at the home pose, all joints 0 = the calibrated middle,
-  # which the real arm holds collision-free: a URDF geometry mismatch, like the gantry contacts in
-  # recorded poses; revisit with the shoulder-pan axis measurement).
+  # checked, so planning keeps them apart (needed before any two-arm work).
   check_pairs:
+    - [head_camera, right_arm_link_4]
     - [head_pan, right_arm_link_4]
     - [head_tilt, right_arm_link_4]
-    - [left_arm_link_1, right_pinc_open_base_link]
-    - [left_arm_link_1, right_pinc_open_left_arm]
-    - [left_arm_link_1, right_pinc_open_left_finger]
-    - [left_arm_link_1, right_pinc_open_right_arm]
-    - [left_arm_link_1, right_pinc_open_right_finger]
-    - [left_arm_link_2, right_pinc_open_base_link]
-    - [left_arm_link_2, right_pinc_open_left_arm]
-    - [left_arm_link_2, right_pinc_open_left_finger]
-    - [left_arm_link_2, right_pinc_open_right_arm]
-    - [left_arm_link_2, right_pinc_open_right_finger]
     - [left_arm_link_2, right_wrist_camera]
     - [left_arm_link_3, right_pinc_open_base_link]
     - [left_arm_link_3, right_pinc_open_left_arm]
+    - [left_arm_link_3, right_pinc_open_left_finger]
     - [left_arm_link_3, right_pinc_open_right_arm]
-    - [left_arm_link_3, right_pinc_open_right_finger]
-    - [right_arm_link_1, right_pinc_open_left_finger]
+    - [right_arm_link_2, right_pinc_open_left_finger]
+    - [right_arm_link_2, right_pinc_open_right_finger]
   arm: right  # the arm that moves; the other is held at `other_arm_rest`
 
   # Hand frame: on the PincOpen base, fingers along its +x. batchplan's hands take z along the
@@ -67,7 +54,11 @@ hold:
   # (arms_only.DEFAULT_LIFT_MM). URDF gantry_axis is prismatic along -z: gantry_axis = mm / 1000.
   # From the recordings (keys_into_bowl_ob15_depth_rgb, 70 episodes: lift 0-4.3 mm 5-95%,
   # median 2.7; head pan/tilt medians): the pose the real data was recorded at.
-  lift_mm: 3
+  # The ob15_arms recordings (13 datasets, e.g. block_passing_gv, cleaning_up_brackets) hold lift
+  # 23 mm, head pan 0, tilt 60 (LeRobot units; ob15_arms' defaults 25 mm / tilt 60). Only the older
+  # robot_type ob15 recording keys_into_bowl holds 3 mm, pan 16, tilt 31. Exports take the hold from
+  # their reference dataset (icl_taskgen.export.reference_hold); this is the default for planning.
+  lift_mm: 23
   # The lift with the most reachable table for whole picks (scripts/sweep_motion_aware.sh: cells some
   # yaw and grasp pitch reaches at 1.5, 5 and 8 cm above the recordings' table, z 0.59): 35 mm, 0.045
   # m2 against 0.032 at 0 mm; 0 at 100 mm and up. For data meant to go with future recordings at that
@@ -79,12 +70,14 @@ hold:
   # that mixes with the existing recordings (made at 3 mm). future: data for recordings to come, the
   # reach-best 35 mm, but stacking at 25 (Owen: 3-25 mm; stack 35/40 at 3 mm, 14/40 at 35 mm).
   task_lifts_mm:
-    mix: 3
+    mix: 23  # the ob15_arms recordings' lift (keys_into_bowl alone: 3)
     future:
       default: 35
       stack: 25
-  head_pan_deg: 16
-  head_tilt_deg: 31
+  # LeRobot head_pan/head_tilt .pos in the recordings' units (normalized, see mapping.units):
+  # 12.5 and 15.4 deg with the calibrated head ranges.
+  head_pan_pos: 0
+  head_tilt_pos: 60
   # The other arm, URDF radians (joint_1..5): the stow pose of ob15_mission (mission_node.py,
   # stowed_left), joint_2 clamped from 1.78 to its URDF limit 1.7768.
   other_arm_rest: [0.27, 1.7768, 1.66, 1.25, 0.14]
@@ -104,6 +97,12 @@ gripper:
   closed_pos: 100
 
 mapping:
+  # The recordings' .pos units: "normalized" (LeRobot's OB15 default, use_degrees=False): -100..100
+  # across each joint's calibrated range, zero at its middle. Every OB15 recording's state peaks at
+  # exactly 100.0 (scripts/check_units.py), so they are in these units, not degrees: degrees =
+  # units x half range / 100 (pan 1.21, lift 1.02, elbow 0.97, wrist flex 1.05, roll 1.55 deg a unit).
+  units: normalized
+  calibration: ob15_calibration_2026-08-24.json
   # URDF rad = direction * radians(LeRobot deg), per joint shoulder_pan, shoulder_lift,
   # elbow_flex, wrist_flex, wrist_roll. From the ROS driver: sts3215_node.cpp reads
   # rad = dir * (raw * 2pi/4095 - offset), offset = the LeRobot calibration mid-point, and
@@ -209,8 +208,8 @@ cameras:
     parent: head_camera
     xyz: [0.0, 0.0, 0.0]
     rpy: [0.0, 0.0, 0.0]
-    width: 640
-    height: 360
+    width: 960  # the recordings' head stream (observation.images.head, 540 x 960)
+    height: 540
     fov_h_deg: 69
     lens: {model: pinhole}
     # head_pan/head_tilt.pos (LeRobot degrees) -> URDF radians: the Jetson head driver's directions,

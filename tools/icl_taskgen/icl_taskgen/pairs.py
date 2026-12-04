@@ -15,7 +15,7 @@ import numpy as np
 
 import batchplan as bp
 
-from .sampling import hand_over, is_reachable, name_of, yaw_of
+from .sampling import WAYPOINT_TOP, YAW_CONTINUITY, hand_over, is_reachable, name_of, yaw_of
 from .scenes import SceneOptions, _graspable_yaw, down_quat, sample_scene, yaw_quat
 from .templates import PickSpec, PlaceSpec, PushSpec, WaypointSpec, pick_lift, pick_place, push, waypoints
 
@@ -59,7 +59,7 @@ def sample_instance(template: str, ident: int, rng: np.random.Generator) -> Inst
     if template == "random_waypoints":
         k = int(rng.integers(2, 7))
         program = [{"role": int(rng.integers(0, 2)), "dx": float(rng.uniform(-0.03, 0.03)),
-                    "dy": float(rng.uniform(-0.03, 0.03)), "h": float(rng.uniform(0.03, 0.07)),
+                    "dy": float(rng.uniform(-0.03, 0.03)), "h": float(rng.uniform(0.025, WAYPOINT_TOP)),
                     "grip": (float(rng.integers(0, 2)) if rng.random() < 0.3 else None)} for _ in range(k)]
         return Instance(template, ident, {"k": k, "program": program}, f"Follow the {k} waypoints around the {{A}} and the {{B}}.")
     if template == "pick_lift":
@@ -125,8 +125,8 @@ def realize(inst: Instance, scene, world: int, start: np.ndarray, reach, rng: np
                 yaws = reach.reachable_yaws(float(xy[0]), float(xy[1]))
                 if not len(yaws):
                     continue
-                if prev is None:
-                    yaw = float(yaws[0])
+                if prev is None or not YAW_CONTINUITY:
+                    yaw = float(rng.choice(yaws))
                 else:
                     pv = yaw_of(prev)
                     yaw = float(yaws[np.argmin(np.abs((yaws - pv + np.pi / 2) % np.pi - np.pi / 2))])

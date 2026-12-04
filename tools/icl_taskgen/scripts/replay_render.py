@@ -86,7 +86,7 @@ def main() -> None:
         return
 
     cfg = load_config(args.config)
-    hold = dict(cfg["hold"], head_directions=cfg["cameras"]["head"].get("head_directions", [1, -1]))
+    hold = dict(cfg["hold"], _cfg=cfg)
     renderer = SceneRenderer(cfg, expand_xacro(cfg), cameras=args.cameras, seed=args.seed)
     info = json.loads((args.export / "meta/info.json").read_text())
     tasks = pd.read_parquet(args.export / "meta/tasks.parquet")

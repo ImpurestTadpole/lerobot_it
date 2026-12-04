@@ -19,7 +19,7 @@ frame_k = int(sys.argv[3]) if len(sys.argv) > 3 else -1
 fast_faces = int(sys.argv[4]) if len(sys.argv) > 4 else 1500
 
 cfg = load_config("configs/ob15_right_arm.yaml")
-hold = dict(cfg["hold"], head_directions=cfg["cameras"]["head"].get("head_directions", [1, -1]))
+hold = dict(cfg["hold"], _cfg=cfg)
 frames, _ = frames_from_export(export, episode, hold, cfg["hold"]["other_arm_rest"], arm=cfg["robot"]["arm"])
 frame = frames[frame_k]
 variants = [("full meshes, shadows", dict(max_faces=None, shadows=True)),

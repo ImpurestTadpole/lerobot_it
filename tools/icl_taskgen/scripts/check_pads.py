@@ -18,7 +18,7 @@ import pandas as pd
 from PIL import Image, ImageDraw
 
 from icl_taskgen.render import Frame, SceneRenderer
-from icl_taskgen.robot import expand_xacro, load_config
+from icl_taskgen.robot import expand_xacro, load_config, pos_to_urdf
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 DATA = Path.home() / ".cache/huggingface/lerobot/Odog16"
@@ -59,7 +59,7 @@ def main() -> None:
         joints = {"gantry_axis": s[col["gantry.height_mm"]] / 1000.0}
         for arm in ("right", "left"):
             deg = s[[col[f"{arm}_arm_{j}.pos"] for j in JOINTS]]
-            joints.update({f"{arm}_arm_joint_{k + 1}": v for k, v in enumerate(np.radians(deg) * dirs[arm])})
+            joints.update({f"{arm}_arm_joint_{k + 1}": v for k, v in enumerate(pos_to_urdf(cfg, arm, deg))})
         # LeRobot gripper.pos -> batchplan channel (1 open, 0 closed), the measured polarity.
         grip = {arm: float(np.clip((s[col[f"{arm}_arm_gripper.pos"]] - g["closed_pos"]) / (g["open_pos"] - g["closed_pos"]), 0, 1))
                 for arm in ("right", "left")}

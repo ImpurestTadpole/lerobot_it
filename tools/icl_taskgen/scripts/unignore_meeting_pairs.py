@@ -20,9 +20,10 @@ CONFIG = "configs/ob15_right_arm.yaml"
 
 def meeting(robot):
     qual = robot.qualify(pair_meshes=True)
+    keep = {frozenset(p) for p in (load_config(CONFIG)["robot"].get("keep_ignored") or [])}
     out = []
     for p in qual.ignored:
-        if p.meshes is not None and type(p.meshes).__name__ == "Meet":
+        if p.meshes is not None and type(p.meshes).__name__ == "Meet" and frozenset(p.links) not in keep:
             out.append((tuple(p.links), type(p.reason).__name__))
     return qual, out
 

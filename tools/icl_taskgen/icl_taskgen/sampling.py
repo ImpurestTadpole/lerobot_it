@@ -54,11 +54,20 @@ def yaw_of(pose: bp.Pose) -> float:
     return float(2 * np.arctan2(y, x))
 
 
+# Waypoint heights above the table, and whether consecutive waypoints keep a close yaw. Chosen from
+# scripts/variety_waypoints.py (120 scenes, 23 mm lift): the strict sampler (heights to the reach
+# map's 8 cm, yaw kept close) succeeded 119/120 but cut the yaw change between waypoints from 43 to
+# 13 deg and the heights to 2.4-7.8 cm; heights to 11 cm with a random reachable yaw keep 114/120
+# and restore both (43 deg, 2.5-10.5 cm). Object clearance and the alternatives stay.
+WAYPOINT_TOP = 0.11
+YAW_CONTINUITY = False
+
+
 def waypoint_candidates(reach, rng, scene, prev: bp.Pose | None, n: int) -> list[bp.Pose]:
     """`n` fingers-down poses over reachable cells, inside the reach map's height band, clear of
     the objects (over an object's footprint, 3 cm above its top), at the reachable yaw closest to the
     previous waypoint's (a parallel gripper repeats every half turn)."""
-    lo, hi = min(reach.heights) + 0.005, max(reach.heights)
+    lo, hi = min(reach.heights) + 0.005, max(WAYPOINT_TOP, max(reach.heights))
     cells = np.argwhere(reach.reachable())
     out = []
     for _ in range(200):
@@ -78,7 +87,7 @@ def waypoint_candidates(reach, rng, scene, prev: bp.Pose | None, n: int) -> list
         yaws = reach.reachable_yaws(float(xy[0]), float(xy[1]))
         if not len(yaws):
             continue
-        if prev is None:
+        if prev is None or not YAW_CONTINUITY:
             yaw = float(rng.choice(yaws))
         else:
             p = yaw_of(prev)
