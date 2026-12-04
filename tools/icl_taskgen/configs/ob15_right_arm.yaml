@@ -81,10 +81,12 @@ mapping:
   # unverified (joint 1 near 0 in that pose; joint 5 only rolls the hand).
   right:
     directions: [1, 1, 1, -1, 1]
-    # Joint limits from the real recordings: min/max of state and action over the 19 local
-    # robot_type ob15 datasets (scripts/real_ranges.py), +-5 deg, in LeRobot degrees. Replace the
-    # URDF's (shoulder_lift reached -107.7 deg against a URDF -101.8).
-    limits_deg: [[-68.4, 55.2], [-112.7, 70.3], [-78.8, 95.3], [-73.1, 157.5], [-36.1, 50.4]]
+    # Joint limits from the active LeRobot calibration (configs/ob15_calibration_2026-08-24.json, the
+    # Jetson's calibration/robots/ob15/None.json): +-(range_max - range_min) / 2 * 360 / 4095 deg,
+    # zero at the calibrated middle (its mid ticks reproduce the ROS driver's offsets exactly). The
+    # URDF's limits are the same numbers (the tighter arm). Every OB15 recording's state lies inside
+    # them; only teleop actions go past (scripts/limits_from_calibration.py).
+    limits_deg: [[-120.6, 120.6], [-101.8, 101.8], [-97.3, 97.3], [-104.8, 104.8], [-154.9, 154.9]]
   # Left arm CONFIRMED 2026-12-04 by the same static check (at /joint_states
   # [-0.028, 1.764, 1.476, 1.590, 0.158]: fingertips forward of and below the shoulder, fingers
   # down = option A, as published): joints 2, 3, 4 right; joints 1 and 5 still unverified. The
@@ -167,7 +169,8 @@ cameras:
     height: 360
     fov_h_deg: 69
     lens: {model: pinhole}
-    # head_pan/head_tilt.pos (LeRobot degrees) -> URDF radians: the Jetson head driver's directions.
+    # head_pan/head_tilt.pos (LeRobot degrees) -> URDF radians: the Jetson head driver's directions,
+    # UNVERIFIED (the driver yaml says so) until Owen's RViz check of head pan/tilt.
     head_directions: [1, -1]
 
 pads:

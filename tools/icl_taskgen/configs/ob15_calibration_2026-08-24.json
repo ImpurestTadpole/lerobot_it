@@ -1,0 +1,17 @@
+{
+  "_source": "Jetson ~/.cache/huggingface/lerobot/calibration/robots/ob15/None.json, modified 2026-08-24 01:09:19 +0100, sent by the ROS session 2026-12-04 (the only OB15 calibration; ob15_arms loads it). drive_mode 0 everywhere.",
+  "left_arm_shoulder_pan":  {"id": 1, "drive_mode": 0, "homing_offset": -291,  "range_min": 710, "range_max": 3451},
+  "left_arm_shoulder_lift": {"id": 2, "drive_mode": 0, "homing_offset": 1890,  "range_min": 898, "range_max": 3267},
+  "left_arm_elbow_flex":    {"id": 3, "drive_mode": 0, "homing_offset": -1073, "range_min": 793, "range_max": 3009},
+  "left_arm_wrist_flex":    {"id": 4, "drive_mode": 0, "homing_offset": -1616, "range_min": 877, "range_max": 3238},
+  "left_arm_wrist_roll":    {"id": 5, "drive_mode": 0, "homing_offset": 521,   "range_min": 285, "range_max": 3823},
+  "left_arm_gripper":       {"id": 6, "drive_mode": 0, "homing_offset": 477,   "range_min": 916, "range_max": 2435},
+  "right_arm_shoulder_pan":  {"id": 1, "drive_mode": 0, "homing_offset": -310,  "range_min": 774, "range_max": 3518},
+  "right_arm_shoulder_lift": {"id": 2, "drive_mode": 0, "homing_offset": -514,  "range_min": 883, "range_max": 3198},
+  "right_arm_elbow_flex":    {"id": 3, "drive_mode": 0, "homing_offset": -807,  "range_min": 891, "range_max": 3104},
+  "right_arm_wrist_flex":    {"id": 4, "drive_mode": 0, "homing_offset": -1206, "range_min": 774, "range_max": 3159},
+  "right_arm_wrist_roll":    {"id": 5, "drive_mode": 0, "homing_offset": -1304, "range_min": 202, "range_max": 3725},
+  "right_arm_gripper":       {"id": 6, "drive_mode": 0, "homing_offset": -1307, "range_min": 1011, "range_max": 2644},
+  "head_pan":  {"id": 7, "drive_mode": 0, "homing_offset": -1574, "range_min": 1154, "range_max": 2933},
+  "head_tilt": {"id": 8, "drive_mode": 0, "homing_offset": 1216,  "range_min": 1547, "range_max": 2676}
+}
