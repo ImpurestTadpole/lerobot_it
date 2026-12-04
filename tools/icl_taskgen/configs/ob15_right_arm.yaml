@@ -177,3 +177,19 @@ pads:
   left_finger_mesh: assets/pincopen_pad_left.stl
   rgba: [0.98, 0.78, 0.12, 1.0]
   colour_jitter: 0.06
+
+
+render:
+  # Triangle budgets for the visual meshes (icl_taskgen.render): llvmpipe and GPUs alike are bound by
+  # geometry here (the meshes total ~900k triangles; 387 ms a frame for three cameras on CPU). The
+  # parts the cameras see keep detail; at 1500 faces the arm links break up in the head view
+  # (data/render_quality.png). Keys match mesh file names (case-insensitive substrings).
+  mesh_faces:
+    default: 10000
+    wheel: 1500
+    base_link: 3000
+    imu: 300
+    lidar: 600
+    gantry: 6000
+  shadows: true
+  shadow_size: 1024

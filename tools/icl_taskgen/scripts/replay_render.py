@@ -27,6 +27,45 @@ from icl_taskgen.robot import expand_xacro, load_config
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 
+def run_workers(args) -> None:
+    """Shard the episodes over processes: worker k renders every n-th episode into OUT/shard_k,
+    with Mesa's rasterizer threads split between the workers. Prints overall throughput."""
+    import os
+    import subprocess
+    import sys
+
+    if args.out.exists():
+        shutil.rmtree(args.out)
+    args.out.mkdir(parents=True)
+    threads = max(1, (os.cpu_count() or 1) // args.workers)
+    env = dict(os.environ, LP_NUM_THREADS=str(threads))
+    env.pop("PYTHONPATH", None)
+    procs = []
+    t = time.perf_counter()
+    for k in range(args.workers):
+        eps = args.episodes[k::args.workers]
+        if not eps:
+            continue
+        cmd = [sys.executable, __file__, str(args.export), str(args.out / f"shard_{k}"), "--episodes", *map(str, eps),
+               "--cameras", *args.cameras, "--config", args.config, "--seed", str(args.seed + k)]
+        log = (args.out / f"shard_{k}.log").open("w")
+        procs.append((subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT), log))
+    failed = 0
+    for p, log in procs:
+        failed += p.wait() != 0
+        log.close()
+    wall = time.perf_counter() - t
+    frames = 0
+    for k in range(len(procs)):
+        try:
+            frames += LeRobotDataset(f"local/shard_{k}", root=args.out / f"shard_{k}").num_frames
+        except Exception as e:  # noqa: BLE001 - report and go on
+            print(f"shard_{k}: {e}")
+    print(f"{args.workers} workers (LP_NUM_THREADS={threads}): {len(args.episodes)} episodes, {frames} frames in "
+          f"{wall:.0f} s wall = {1000 * wall / max(frames, 1):.1f} ms a frame overall (rendering, writing, encoding); "
+          f"{failed} workers failed")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("export", type=Path)
@@ -35,7 +74,16 @@ def main() -> None:
     ap.add_argument("--cameras", nargs="*", default=["head", "right_wrist", "left_wrist"])
     ap.add_argument("--config", default="tools/icl_taskgen/configs/ob15_right_arm.yaml")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--all", action="store_true", help="every episode of the export")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="split the episodes over this many processes, each writing OUT/shard_<k> (CPU cores split)")
     args = ap.parse_args()
+    if args.all:
+        info0 = json.loads((args.export / "meta/info.json").read_text())
+        args.episodes = list(range(int(info0["total_episodes"])))
+    if args.workers > 1:
+        run_workers(args)
+        return
 
     cfg = load_config(args.config)
     hold = dict(cfg["hold"], head_directions=cfg["cameras"]["head"].get("head_directions", [1, -1]))
@@ -60,9 +108,11 @@ def main() -> None:
         task = task_of[int(rows["task_index"].iloc[0])]
         renderer.new_episode()
         t = time.perf_counter()
+        t_render = t_add = 0.0
         keep = {name: [] for name in args.cameras}
         picks = {0, len(frames) // 2, len(frames) - 1}
         for k, (frame, (_, row)) in enumerate(zip(frames, rows.iterrows())):
+            t0 = time.perf_counter()
             renderer.set_frame(frame)
             out = {key: np.asarray(row[key], dtype=np.float32) for key in ("observation.state", "action", "observation.environment_state")}
             for name in args.cameras:
@@ -71,11 +121,18 @@ def main() -> None:
                 if k in picks:
                     keep[name].append(img)
             out["task"] = task
+            t1 = time.perf_counter()
             ds.add_frame(out)
+            t_render += t1 - t0
+            t_add += time.perf_counter() - t1
         took = time.perf_counter() - t
+        t0 = time.perf_counter()
         ds.save_episode()
-        print(f"episode {ep}: {len(frames)} frames x {len(args.cameras)} cameras in {took:.1f} s "
-              f"({1000 * took / len(frames):.0f} ms a frame), task '{task}'")
+        t_save = time.perf_counter() - t0
+        n = len(frames)
+        print(f"episode {ep}: {n} frames x {len(args.cameras)} cameras: render {1000 * t_render / n:.0f} ms, "
+              f"add_frame {1000 * t_add / n:.0f} ms, save_episode (encode) {1000 * t_save / n:.0f} ms a frame; "
+              f"task '{task}'")
         sheet = Image.new("RGB", (3 * 640, len(args.cameras) * 378), "white")
         draw = ImageDraw.Draw(sheet)
         for r_i, name in enumerate(args.cameras):

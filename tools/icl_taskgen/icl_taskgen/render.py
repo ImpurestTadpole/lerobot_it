@@ -85,6 +85,68 @@ def mujoco_urdf(urdf: Path) -> tuple[str, dict]:
     return ET.tostring(root, encoding="unicode"), mimic
 
 
+def read_stl(path: Path) -> np.ndarray:
+    """Triangles (n, 3, 3) of a binary or ASCII STL."""
+    import struct
+
+    data = path.read_bytes()
+    if data[:5] == b"solid" and b"facet" in data[:400]:
+        v = [list(map(float, ln.split()[1:4])) for ln in data.decode(errors="ignore").splitlines()
+             if ln.strip().startswith("vertex")]
+        return np.asarray(v, dtype=np.float64).reshape(-1, 3, 3)
+    n = struct.unpack("<I", data[80:84])[0]
+    rec = np.frombuffer(data[84:84 + 50 * n], dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+    return rec["v"].astype(np.float64)
+
+
+def write_stl(path: Path, tri: np.ndarray) -> None:
+    import struct
+
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-12
+    rec = np.zeros(len(tri), dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+    rec["n"], rec["v"] = n, tri
+    path.write_bytes(b"simplified".ljust(80, b" ") + struct.pack("<I", len(tri)) + rec.tobytes())
+
+
+def simplified(path: Path, max_faces: int, cache: Path) -> Path:
+    """`path`, or a decimated copy with at most `max_faces` triangles (cached by file and target).
+    The renderer is geometry-bound: the OB15's visual meshes total ~900k triangles, mostly in
+    parts the cameras barely see (gantry, base, wheels)."""
+    import hashlib
+
+    import fast_simplification
+
+    tri = read_stl(path)
+    if len(tri) <= max_faces:
+        return path
+    key = hashlib.sha1(f"{path}:{path.stat().st_mtime}:{max_faces}".encode()).hexdigest()[:12]
+    out = cache / f"{path.stem.replace(' ', '_')}-{key}.stl"
+    if not out.exists():
+        verts, inverse = np.unique(np.round(tri.reshape(-1, 3), 7), axis=0, return_inverse=True)
+        faces = inverse.reshape(-1, 3)
+        faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
+        v2, f2 = fast_simplification.simplify(verts.astype(np.float32), faces.astype(np.int64),
+                                              target_reduction=1.0 - max_faces / len(faces))
+        cache.mkdir(parents=True, exist_ok=True)
+        write_stl(out, v2[f2])
+    return out
+
+
+def object_width(row: np.ndarray, direction: np.ndarray) -> float:
+    """Width (m) of a batchplan obstacle row along a world direction: a box's extent along it, a
+    cylinder's diameter (grasped across its axis), a sphere's diameter."""
+    kind, size = int(round(row[1])), np.asarray(row[5:8], dtype=np.float64)
+    if kind == 0:
+        x, y, z, w = row[8:12]
+        R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        u = np.asarray(direction, dtype=np.float64)
+        return float(2.0 * np.sum(np.abs(R.T @ (u / np.linalg.norm(u))) * size))
+    return float(2.0 * size[0])
+
+
 class Lens:
     """A camera's projection: a pinhole render, remapped to the lens's model if it is a fisheye."""
 
@@ -124,15 +186,31 @@ class Frame:
     joints: dict[str, float]
     grippers: dict[str, float]  # side -> batchplan gripper channel (1 open, 0 closed)
     objects: np.ndarray  # (k, 12): present, kind, centre xyz, size xyz, quaternion xyzw (batchplan)
+    # side -> the row of `objects` that hand closes on (the episode's carried object), if any: a
+    # closing gripper stops at its width across the fingers instead of closing through it.
+    holding: dict[str, int] | None = None
 
 
 class SceneRenderer:
-    def __init__(self, cfg: dict, urdf: Path, cameras: list[str] | None = None, seed: int = 0):
+    def __init__(self, cfg: dict, urdf: Path, cameras: list[str] | None = None, seed: int = 0,
+                 max_faces: int | dict | None = None, shadows: bool | None = None):
+        render_cfg = cfg.get("render", {})
+        max_faces = render_cfg.get("mesh_faces") if max_faces is None else max_faces
+        shadows = render_cfg.get("shadows", True) if shadows is None else shadows
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
         self.camera_names = cameras or list(cfg["cameras"])
         text, self.mimic = mujoco_urdf(urdf)
         spec = mujoco.MjSpec.from_string(text)
+        # Triangle budgets by what the cameras see: a number for every mesh, or a dict of file-stem
+        # substrings to budgets with "default" (config render.mesh_faces).
+        budgets = max_faces if isinstance(max_faces, dict) else ({"default": max_faces} if max_faces else None)
+        if budgets:
+            for mesh in spec.meshes:
+                stem = Path(mesh.file).stem.lower()
+                cap = next((v for k, v in budgets.items() if k != "default" and k.lower() in stem), budgets.get("default"))
+                if cap:
+                    mesh.file = str(simplified(Path(mesh.file), int(cap), ROOT / "data/cache/meshes"))
         self.lenses = {name: Lens(cfg["cameras"][name]) for name in self.camera_names}
         width = max(lens.render_size[0] for lens in self.lenses.values())
         height = max(lens.render_size[1] for lens in self.lenses.values())
@@ -142,13 +220,16 @@ class SceneRenderer:
         # of the model's extent (which the floor enlarges), so fix the extent and set a small one:
         # 1 m extent, near plane 3 mm.
         spec.stat.extent = 1.0
+        # Shadow map size: MuJoCo's default 4096 x 4096 is filled for every camera render, which on
+        # a CPU rasterizer costs more than the scene (config render.shadow_size).
+        spec.visual.quality.shadowsize = int(render_cfg.get("shadow_size", 4096))
         spec.visual.map.znear = 0.003
         spec.visual.map.zfar = 20.0
         # A head light and ambient light so surfaces facing away from the top light still read in
         # their colour (the pads' faces the wrist camera sees are mostly side-lit).
         spec.visual.headlight.ambient = [0.35, 0.35, 0.35]
         spec.visual.headlight.diffuse = [0.45, 0.45, 0.45]
-        spec.worldbody.add_light(pos=[0.5, 0, 2.2], dir=[0, 0, -1], diffuse=[0.6, 0.6, 0.6], castshadow=True)
+        spec.worldbody.add_light(pos=[0.5, 0, 2.2], dir=[0, 0, -1], diffuse=[0.6, 0.6, 0.6], castshadow=shadows)
         spec.worldbody.add_light(pos=[0.2, -0.8, 1.6], dir=[0.2, 0.6, -1], diffuse=[0.35, 0.35, 0.35], castshadow=False)
         spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[1.5, 1.5, 0.1], pos=[0, 0, -0.08],
                                 rgba=[0.45, 0.42, 0.40, 1])  # the floor, about where it is under base_link
@@ -224,8 +305,16 @@ class SceneRenderer:
         d.qpos[:] = 0
         for name, value in frame.joints.items():
             d.qpos[m.joint(name).qposadr[0]] = value
+        holding = frame.holding or {}
+        if holding:
+            mujoco.mj_kinematics(m, d)  # the hands' orientations, for the widths across the fingers
         for side, g in frame.grippers.items():
-            d.qpos[m.joint(f"{side}_pinc_open_gripper").qposadr[0]] = self.q_closed + float(g) * (self.q_open - self.q_closed)
+            q_closed = self.q_closed
+            row = holding.get(side)
+            if row is not None and row < len(frame.objects) and frame.objects[row][0] > 0.5:
+                closing = d.xmat[m.body(f"{side}_pinc_open_base_link").id].reshape(3, 3)[:, 1]  # hand y
+                q_closed = max(q_for_gap(1000.0 * object_width(frame.objects[row], closing)), self.q_open)
+            d.qpos[m.joint(f"{side}_pinc_open_gripper").qposadr[0]] = q_closed + float(g) * (self.q_open - q_closed)
         for joint, (leader, mul, off) in self.mimic.items():
             d.qpos[m.joint(joint).qposadr[0]] = mul * d.qpos[m.joint(leader).qposadr[0]] + off
         used = {"box": 0, "cylinder": 0}
@@ -281,6 +370,9 @@ def frames_from_export(root: Path, episode: int, hold: dict, other_arm_rest: lis
     state = np.stack(rows["observation.state"].to_numpy())
     env = np.stack(rows["observation.environment_state"].to_numpy())
     other = "left" if arm == "right" else "right"
+    meta = json.loads((root / "meta/batchplan.json").read_text())
+    carried = meta["episodes"][episode].get("carried_obstacle")
+    holding = {arm: int(carried)} if carried is not None and carried >= 0 else None
     head_dirs = hold.get("head_directions", [1, -1])
     base = {"gantry_axis": float(hold["lift_mm"]) / 1000.0,
             "head_pan_joint": head_dirs[0] * np.radians(hold["head_pan_deg"]),
@@ -293,5 +385,5 @@ def frames_from_export(root: Path, episode: int, hold: dict, other_arm_rest: lis
             if n.startswith(f"{arm}_arm_joint_"):
                 joints[n] = float(s[k])
         grip = float(s[names.index("gripper")]) if "gripper" in names else 1.0
-        out.append(Frame(joints, {arm: grip, other: 1.0}, e[7:].reshape(-1, 12)))
+        out.append(Frame(joints, {arm: grip, other: 1.0}, e[7:].reshape(-1, 12), holding))
     return out, float(info["fps"])
