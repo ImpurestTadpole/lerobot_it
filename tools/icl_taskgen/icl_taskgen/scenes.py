@@ -105,6 +105,28 @@ def reach_map(
     return ReachMap(table, arm.lift_m, xs, ys, yaw_list, ok, tuple(heights))
 
 
+def cached_reach_map(arm: Ob15Arm, table: Table, **kwargs) -> ReachMap:
+    """`reach_map`, saved under data/cache by everything that decides it (the robot's config,
+    the hold pose, the table, the options), since with fine spheres it takes minutes."""
+    import hashlib
+    import json
+
+    from .robot import CACHE
+
+    ik = kwargs.get("ik", OB15_MOTION.goal_ik)
+    key = json.dumps([arm.cfg, arm.lift_m, [table.top_z, list(table.x), list(table.y), table.thickness],
+                      {k: v for k, v in kwargs.items() if k not in ("ik", "device")}, repr(ik)],
+                     sort_keys=True, default=str)
+    path = CACHE / f"reach-{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz"
+    if path.exists():
+        d = np.load(path)
+        return ReachMap(table, arm.lift_m, d["xs"], d["ys"], d["yaws"], d["ok"], tuple(d["heights"]))
+    m = reach_map(arm, table, **kwargs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, xs=m.xs, ys=m.ys, yaws=m.yaws, ok=m.ok, heights=np.asarray(m.heights))
+    return m
+
+
 @dataclass
 class SceneObject:
     name: str

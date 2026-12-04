@@ -280,6 +280,15 @@ class PlaceSpec:
     place: bp.Pose
     approach: float = 0.08  # meters above the place pose the straight move down starts
     task: str = "Put the box down at the target."
+    # What it is set down on (an obstacle index of the world): the table by default (the pick's
+    # support), or another object to stack on.
+    support: int | None = None
+
+    @property
+    def place_support(self) -> int:
+        """The support's index once the picked object is out of the world (world.without)."""
+        b = self.pick.support if self.support is None else self.support
+        return b - 1 if b > self.pick.box else b
 
     @property
     def world(self) -> int:
@@ -300,7 +309,8 @@ def pick_place(
     gripper_time: float = 0.5,
     motion: Motion = SO101_MOTION,
 ) -> list[PickResult]:
-    """`pick_lift`, then carry (planned, holding the box), lower straight onto the support, open,
+    """`pick_lift`, then carry (planned, holding the box), lower straight onto the support (the
+    table, or another object: `PlaceSpec.support`), open,
     and back off straight up. Results carry the PlaceSpec in `spec`; stages "carry", "lower" and
     "retreat" are added to pick's."""
     picks = pick_lift(device, robot, worlds, [s.pick for s in specs], hand, dt, gripper_time, motion=motion)
@@ -314,7 +324,7 @@ def pick_place(
     # retreat with the box where it was set down, the hand allowed to touch it.
     carry_w = device.upload([w.without(s.box) for w, s in pairs])
     lower_w = device.upload([
-        w.without(s.box).replace(touch=[*w.without(s.box).touch, bp.Touch.held(s.pick.support, 0)]) for w, s in pairs
+        w.without(s.box).replace(touch=[*w.without(s.box).touch, bp.Touch.held(s.place_support, 0)]) for w, s in pairs
     ])
     retreat_w = device.upload([
         _world_with_moved_box(w, s.box, w.obstacles[s.box].placed(s.place), hand_links) for w, s in pairs
@@ -468,4 +478,71 @@ def push(
         r = results[i]
         r.stage, r.reason, r.end_q, r.segments = "", "", segs[3].positions[-1], segs
         r.demo = _demonstration(s, box.pose, moved.pose, segs, dt)
+    return results
+
+
+# ── Waypoints (reach_above, touch_seq, random_waypoints) ────────────────────────────────────────
+
+
+@dataclass
+class WaypointSpec:
+    """Visit hand poses in order, each by a planned free-space path; after a waypoint the gripper
+    may open (1) or close (0). Nothing is carried: the gripper channel is all that changes."""
+
+    world: int
+    start: np.ndarray
+    waypoints: list[bp.Pose]
+    gripper_after: list[float | None]  # per waypoint: the gripper value to go to there, or None
+    speed_scale: float = 1.0
+    task: str = "Move the gripper through the waypoints."
+    gripper_start: float = 1.0
+
+
+def waypoints(
+    device: bp.Device,
+    robot: bp.Robot,
+    worlds: list[bp.World],
+    specs: list[WaypointSpec],
+    dt: float = 1 / 30,
+    gripper_time: float = 0.5,
+    motion: Motion = SO101_MOTION,
+) -> list[PickResult]:
+    """Plan each spec from its start through its waypoints, batched per waypoint index over the
+    specs still going; a spec stops at the first waypoint it cannot reach (stage "waypoint k")."""
+    uploaded = device.upload(worlds)
+    results = [PickResult(s) for s in specs]
+    q = {i: np.asarray(s.start, dtype=np.float32) for i, s in enumerate(specs)}
+    grip = {i: float(s.gripper_start) for i, s in enumerate(specs)}
+    segs: dict[int, list[Segment]] = {i: [] for i in range(len(specs))}
+    for k in range(max(len(s.waypoints) for s in specs)):
+        ids = [i for i, s in enumerate(specs) if k < len(s.waypoints) and not results[i].stage]
+        if not ids:
+            break
+        planned = bp.plan(device, uploaded, [
+            bp.PlanProblem(specs[i].world, q[i], specs[i].waypoints[k]) for i in ids
+        ], motion.plan)
+        for n, i in enumerate(ids):
+            if planned.failures[n] is not None:
+                results[i].stage, results[i].reason = f"waypoint {k}", str(planned.failures[n])
+                continue
+            seg = _timed(robot, planned.best(n), dt, specs[i].speed_scale, grip[i])
+            segs[i].append(seg)
+            q[i] = seg.positions[-1]
+            g = specs[i].gripper_after[k]
+            if g is not None and g != grip[i]:
+                segs[i].append(_hold(q[i], gripper_time, dt, grip[i], g))
+                grip[i] = g
+    for i, s in enumerate(specs):
+        if results[i].stage or not segs[i]:
+            continue
+        parts = [segs[i][0]] + [
+            Segment(x.positions[1:], x.velocities[1:], x.accelerations[1:], x.gripper[1:]) for x in segs[i][1:]
+        ]
+        pos = np.concatenate([x.positions for x in parts])
+        traj = bp.JointTrajectory(dt, dt * (len(pos) - 1), pos, np.concatenate([x.velocities for x in parts]),
+                                  np.concatenate([x.accelerations for x in parts]))
+        grip_ch = np.concatenate([x.gripper for x in parts])[:, None]
+        r = results[i]
+        r.end_q, r.segments = pos[-1], segs[i]
+        r.demo = bp.datagen.Demonstration(s.world, s.task, s.waypoints[-1], traj, grip_ch)
     return results
