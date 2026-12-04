@@ -68,6 +68,13 @@ hold:
   # From the recordings (keys_into_bowl_ob15_depth_rgb, 70 episodes: lift 0-4.3 mm 5-95%,
   # median 2.7; head pan/tilt medians): the pose the real data was recorded at.
   lift_mm: 3
+  # The lift with the most reachable table for whole picks (scripts/sweep_motion_aware.sh: cells some
+  # yaw and grasp pitch reaches at 1.5, 5 and 8 cm above the recordings' table, z 0.59): 35 mm, 0.045
+  # m2 against 0.032 at 0 mm; 0 at 100 mm and up. For data meant to go with future recordings at that
+  # lift (run_ob15_templates.py --lift-mm 35); sim that mixes with the existing recordings keeps 3.
+  # Template yields, 40 scenes each: 208/280 at 3 mm, 176/280 at 35 mm (stacking carries go out of
+  # reach as the arm comes down).
+  lift_mm_future: 35
   head_pan_deg: 16
   head_tilt_deg: 31
   # The other arm, URDF radians (joint_1..5): the stow pose of ob15_mission (mission_node.py,

@@ -28,7 +28,7 @@ LOADED_GAP = 0.06  # m, stand-in for the PincOpen's measured open gap
 # The recordings' table (scripts/probe_real_fk.py: top z 0.597-0.623 in base_link), reached from the
 # robot's front edge out. The reach map's heights bound every hand target above it.
 TABLE = Table(top_z=0.59, x=(0.0, 0.45), y=(-0.40, 0.10))
-REACH_HEIGHTS = (0.015, 0.05)
+REACH_HEIGHTS = (0.015, 0.05, 0.08)
 COLOUR_NAMES = ["red", "blue", "yellow", "green", "purple", "orange"]
 ALL = ["reach_above", "touch_seq", "random_waypoints", "pick_lift", "pick_place_rel", "stack", "push"]
 
