@@ -19,9 +19,14 @@ def arm():
     return load(CONFIG, lift_mm=load_config(CONFIG)["hold"]["lift_mm"] or 25)
 
 
+# The table the recordings show (scripts/probe_real_fk.py): top at z ~0.59 in base_link, reached
+# from the robot's front edge outward.
+TABLE = Table(top_z=0.59, x=(0.0, 0.45), y=(-0.40, 0.10))
+
+
 @pytest.fixture(scope="module")
 def reach(arm):
-    return reach_map(arm, Table(top_z=0.60), cell=0.03, yaws=6)
+    return reach_map(arm, TABLE, cell=0.03, yaws=6, heights=(0.015, 0.05), ik=arm.motion.goal_ik)
 
 
 def test_only_the_arm_moves_and_its_hand_frame_keeps_batchplans_convention(arm):
@@ -52,12 +57,6 @@ def test_fk_matches_the_real_robot(arm):
         assert err < 0.01, f"FK {err * 1e3:.0f} mm from the measured fingertips at {e['pos_deg']}"
 
 
-@pytest.mark.xfail(
-    reason="With the provisional j3+j4 flip and the recordings' joint limits (wrist_roll -36..50 deg) the "
-    "modelled arm reaches ~no table top-down; open until the head-camera overlay test confirms the "
-    "directions (scripts/overlay_check.py)",
-    strict=False,
-)
 def test_scenes_are_reachable_apart_and_repeatable(reach):
     assert reach.reachable().any(), "the arm reaches some of this table"
     scenes = [sample_scene(np.random.default_rng(s), reach, SceneOptions()) for s in range(30)]

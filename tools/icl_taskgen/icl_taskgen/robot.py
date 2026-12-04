@@ -156,7 +156,8 @@ def load(config: str | Path | dict, lift_mm: float | None = None, refit: bool = 
     tcp = f"{arm}_tcp"
     urdf = expand_xacro(cfg)
     # Spheres are fitted with the locked joints at their values: one cache per lift and head pose.
-    key = hashlib.sha1(repr((urdf.name, sorted(locked.items()), r["sphere_budget"], arm)).encode()).hexdigest()[:12]
+    tolerances = {k.format(arm=arm): float(v) for k, v in (r.get("sphere_tolerances") or {}).items()}
+    key = hashlib.sha1(repr((urdf.name, sorted(locked.items()), r["sphere_budget"], arm, sorted(tolerances.items()))).encode()).hexdigest()[:12]
     # (Limits do not change the fitted spheres; the cache key leaves them out.)
     spheres = CACHE / f"spheres-{arm}-{key}.json"
     options = bp.RobotOptions(
@@ -168,6 +169,7 @@ def load(config: str | Path | dict, lift_mm: float | None = None, refit: bool = 
         # The SRDF's comments hold "--", which strict XML refuses and MoveIt tolerates.
         srdf=re.sub(r"<!--.*?-->", "", Path(r["srdf"]).read_text(), flags=re.S),
         spheres=bp.SphereOptions(budget=r["sphere_budget"]),
+        sphere_tolerances=tolerances,
     )
     if spheres.exists() and not refit:
         options = options.replace(collision_model=bp.CollisionModel.load(str(spheres)))

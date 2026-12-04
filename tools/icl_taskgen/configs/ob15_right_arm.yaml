@@ -12,7 +12,21 @@ robot:
   package_dirs: [/home/owen/ros2_ws/src]
   srdf: /home/owen/ros2_ws/src/ob15_moveit_config/config/ob15.srdf
   joint_limits: /home/owen/ros2_ws/src/ob15_moveit_config/config/joint_limits.yaml
-  sphere_budget: 400
+  sphere_budget: 1600
+  # Links held to a tighter sphere fit (m). With 400 spheres and none named, the model called 22.8%
+  # of the real arm's near-table poses self-colliding (keys_into_bowl; scripts/probe_real_valid.py):
+  # right_arm_link_1 against the gripper base, base_link against the fingers, ~1.2 cm deep.
+  sphere_tolerances:
+    base_link: 0.015
+    "{arm}_arm_link_1": 0.008
+    "{arm}_pinc_open_base_link": 0.005
+    "{arm}_pinc_open_left_finger": 0.005
+    "{arm}_pinc_open_right_finger": 0.005
+    "{arm}_pinc_open_left_arm": 0.005
+    "{arm}_pinc_open_right_arm": 0.005
+    gantry: 0.012
+    "{arm}_arm_link_2": 0.008
+    "{arm}_arm_link_3": 0.008
   arm: right  # the arm that moves; the other is held at `other_arm_rest`
 
   # Hand frame: on the PincOpen base, fingers along its +x. batchplan's hands take z along the
@@ -57,10 +71,13 @@ mapping:
   # shoulder height with the fingers horizontal (87 deg), unlike a tabletop task. Flipping j4
   # ([1, 1, 1, -1, 1]: table z 0.598, IQR 1.4 cm, fingers 11 deg from vertical) or j3 and j4
   # ([1, 1, -1, -1, 1]: z 0.541, IQR 1.2 cm, 6 deg) puts them on one plane.
-  # PROVISIONAL: joints 3 and 4 flipped, as decided 2026-12-03; confirm with the head-camera overlay
-  # test (scripts/overlay_check.py) before any scale run.
+  # CONFIRMED 2026-12-04 by a static check on the robot (scripts/describe_options.py): at
+  # /joint_states [-0.072, -1.736, 1.639, 1.119, 0.151] Owen saw the right fingertips forward of
+  # and below the shoulder, fingers down = option B, joint 4 flipped (A, all +1, put them 27 cm
+  # above, fingers up; flipping joint 3 put them behind the shoulder). Joints 1 and 5 are still
+  # unverified (joint 1 near 0 in that pose; joint 5 only rolls the hand).
   right:
-    directions: [1, 1, -1, -1, 1]
+    directions: [1, 1, 1, -1, 1]
     # Joint limits from the real recordings: min/max of state and action over the 19 local
     # robot_type ob15 datasets (scripts/real_ranges.py), +-5 deg, in LeRobot degrees. Replace the
     # URDF's (shoulder_lift reached -107.7 deg against a URDF -101.8).
@@ -70,11 +87,11 @@ mapping:
 
 motion:
   # The tilt of the fingers from vertical every top-down step allows (reach map, the plan's goal
-  # above a grasp, the straight moves). PROVISIONAL, tied to the j3+j4 flip: the recordings'
-  # near-table finger tilt under it is 10/17/24/28 deg (50/75/90/95%, keys_into_bowl; block_passing_gv
-  # 11/17/22/26), so 24 deg covers 90% of what the real arm did. Re-measure if the overlay test
-  # picks other directions (scripts/probe_real_fk.py).
-  tilt_deg: 24
+  # above a grasp, the straight moves). From the recordings under the confirmed directions
+  # (scripts/probe_real_fk.py, frames within 2 cm of each episode's lowest hand point): 90th
+  # percentile 30 deg (keys_into_bowl), 33 (block_passing_gv), 48 (cleaning_up_brackets, looser).
+  # The lowest points lie on one table plane, z 0.597-0.623 m in base_link, 10-14 cm forward.
+  tilt_deg: 33
 
 ik:
   seeds: 256

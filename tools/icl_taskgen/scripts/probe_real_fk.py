@@ -112,3 +112,8 @@ for e in np.unique(ep):
 t = tilt[near]
 print(f"  finger tilt near the table ({near.sum()} frames): percentiles 50/75/90/95 = "
       f"{np.percentile(t, [50, 75, 90, 95]).round(0).tolist()} deg")
+# Table area the real hand covers near the table, in 2 cm cells (compare with reach_map's area).
+cells = {(int(np.floor(x / 0.02)), int(np.floor(y / 0.02))) for x, y in p[near][:, :2]}
+xs, ys = p[near][:, 0], p[near][:, 1]
+print(f"  real hand near the table covers {len(cells) * 0.02**2:.3f} m² in 2 cm cells; x "
+      f"{np.percentile(xs, 5):.2f}..{np.percentile(xs, 95):.2f}, y {np.percentile(ys, 5):.2f}..{np.percentile(ys, 95):.2f} m (5-95%)")
