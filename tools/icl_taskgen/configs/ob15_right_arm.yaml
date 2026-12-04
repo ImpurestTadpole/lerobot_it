@@ -23,9 +23,11 @@ hold:
   # The pose the robot holds while an arm works (as ob15_arms' hold_from records it).
   # ob15_arms' gantry.height_mm: mm DOWN from the top hard stop (zero_at_limit), default 25
   # (arms_only.DEFAULT_LIFT_MM). URDF gantry_axis is prismatic along -z: gantry_axis = mm / 1000.
-  lift_mm: null        # FILL IN: lift height, mm
-  head_pan_deg: null   # FILL IN
-  head_tilt_deg: null  # FILL IN
+  # From the recordings (keys_into_bowl_ob15_depth_rgb, 70 episodes: lift 0-4.3 mm 5-95%,
+  # median 2.7; head pan/tilt medians): the pose the real data was recorded at.
+  lift_mm: 3
+  head_pan_deg: 16
+  head_tilt_deg: 31
   # The other arm, URDF radians (joint_1..5): the stow pose of ob15_mission (mission_node.py,
   # stowed_left), joint_2 clamped from 1.78 to its URDF limit 1.7768.
   other_arm_rest: [0.27, 1.7768, 1.66, 1.25, 0.14]
@@ -52,12 +54,25 @@ mapping:
   # 70 episodes): with [1, 1, 1, 1, 1] each episode's lowest hand point scatters (IQR 5.6 cm) at
   # shoulder height with the fingers horizontal (87 deg), unlike a tabletop task. Flipping j4
   # ([1, 1, 1, -1, 1]: table z 0.598, IQR 1.4 cm, fingers 11 deg from vertical) or j3 and j4
-  # ([1, 1, -1, -1, 1]: z 0.541, IQR 1.2 cm, 6 deg) puts them on one plane. Unchanged here until
-  # the FK check (fk_check) or a measured table height picks one.
+  # ([1, 1, -1, -1, 1]: z 0.541, IQR 1.2 cm, 6 deg) puts them on one plane.
+  # PROVISIONAL: joints 3 and 4 flipped, as decided 2026-12-03; confirm with the head-camera overlay
+  # test (scripts/overlay_check.py) before any scale run.
   right:
-    directions: [1, 1, 1, 1, 1]
+    directions: [1, 1, -1, -1, 1]
+    # Joint limits from the real recordings: min/max of state and action over the 19 local
+    # robot_type ob15 datasets (scripts/real_ranges.py), +-5 deg, in LeRobot degrees. Replace the
+    # URDF's (shoulder_lift reached -107.7 deg against a URDF -101.8).
+    limits_deg: [[-68.4, 55.2], [-112.7, 70.3], [-78.8, 95.3], [-73.1, 157.5], [-36.1, 50.4]]
   left:
     directions: [1, -1, 1, 1, 1]
+
+motion:
+  # The tilt of the fingers from vertical every top-down step allows (reach map, the plan's goal
+  # above a grasp, the straight moves). PROVISIONAL, tied to the j3+j4 flip: the recordings'
+  # near-table finger tilt under it is 10/17/24/28 deg (50/75/90/95%, keys_into_bowl; block_passing_gv
+  # 11/17/22/26), so 24 deg covers 90% of what the real arm did. Re-measure if the overlay test
+  # picks other directions (scripts/probe_real_fk.py).
+  tilt_deg: 24
 
 ik:
   seeds: 256

@@ -72,6 +72,18 @@ class Ob15Arm:
     def device(self) -> bp.Device:
         return bp.Device.cpu(self.robot)
 
+    @property
+    def motion(self):
+        """Top-down tolerances: one tilt for the goal IK, the straight moves and the reach map."""
+        from .templates import Motion  # templates imports nothing from here; avoid a cycle anyway
+
+        tilt = float(np.radians(self.cfg["motion"]["tilt_deg"]))
+        return Motion(
+            bp.IkOptions(seeds=self.cfg["ik"]["seeds"], iterations=self.cfg["ik"]["iterations"], rotation_tolerance=tilt),
+            bp.PoseTolerance.axis_aligned(0.001, tilt),
+            bp.PoseTolerance.axis_aligned(0.002, tilt),
+        )
+
     def base_pose(self) -> bp.Pose:
         """Where the arm's first joint sits in base_link, at the hold pose."""
         return self.robot.link_pose(self.robot.default_q, f"{self.arm}_arm_link_1")
@@ -129,18 +141,30 @@ def load(config: str | Path | dict, lift_mm: float | None = None, refit: bool = 
     for side in ("left", "right"):  # both grippers held open; episodes record the gripper apart
         locked[f"{side}_pinc_open_gripper"] = float(cfg["gripper"]["urdf_open"])
 
+    limits = moveit_limits(r["joint_limits"])
+    # Position limits from the real recordings, LeRobot degrees -> URDF radians (a flipped joint
+    # swaps its ends).
+    mapping = cfg.get("mapping", {}).get(arm, {})
+    for k, (name, bounds) in enumerate(zip(ARM_JOINTS, mapping.get("limits_deg") or [])):
+        d = float(mapping["directions"][k])
+        a, b = sorted(np.radians(np.asarray(bounds, dtype=np.float64)) * d)
+        joint = f"{arm}_{name}"
+        base = limits.get(joint, bp.JointLimits())
+        limits[joint] = base.replace(position=(float(a), float(b)))
+
     hand_base = r["hand_base"].format(arm=arm)
     tcp = f"{arm}_tcp"
     urdf = expand_xacro(cfg)
     # Spheres are fitted with the locked joints at their values: one cache per lift and head pose.
     key = hashlib.sha1(repr((urdf.name, sorted(locked.items()), r["sphere_budget"], arm)).encode()).hexdigest()[:12]
+    # (Limits do not change the fitted spheres; the cache key leaves them out.)
     spheres = CACHE / f"spheres-{arm}-{key}.json"
     options = bp.RobotOptions(
         ee_links=[tcp],
         frames=[bp.Frame(tcp, hand_base, bp.Pose(tuple(r["tcp_offset"]), tuple(r["tcp_rotation"])))],
         lock_joints=locked,
         package_dirs=list(r["package_dirs"]),
-        joint_limits=moveit_limits(r["joint_limits"]),
+        joint_limits=limits,
         # The SRDF's comments hold "--", which strict XML refuses and MoveIt tolerates.
         srdf=re.sub(r"<!--.*?-->", "", Path(r["srdf"]).read_text(), flags=re.S),
         spheres=bp.SphereOptions(budget=r["sphere_budget"]),

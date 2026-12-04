@@ -15,7 +15,7 @@ import numpy as np
 import batchplan as bp
 from icl_taskgen.robot import load
 from icl_taskgen.scenes import SceneOptions, Table, reach_map, sample_scene
-from icl_taskgen.templates import OB15_MOTION, PickSpec, pick_lift
+from icl_taskgen.templates import PickSpec, pick_lift
 
 LOADED_GAP = 0.06  # stand-in for the measured open gap (m)
 
@@ -32,7 +32,7 @@ closed = 0.0 if cfg["closed_mm"] is None else cfg["closed_mm"] / 1000
 hand = arm.robot.gripper(0, bp.GripperCalibration(gap, closed, {f"{arm.arm}_pinc_open_gripper": cfg["urdf_closed"]}))
 
 t = time.perf_counter()
-reach = reach_map(arm, Table(top_z), heights=(0.015, 0.05, max(0.05, approach)), device=device)
+reach = reach_map(arm, Table(top_z), heights=(0.015, 0.05, max(0.05, approach)), device=device, ik=arm.motion.goal_ik)
 print(f"reach map: {reach.area_m2():.3f} m² in {time.perf_counter() - t:.1f} s")
 rng = np.random.default_rng(0)
 scenes = [sample_scene(rng, reach, SceneOptions(edge=0.01)) for _ in range(n)]
@@ -44,7 +44,7 @@ specs = [
 ]
 shapes = collections.Counter(scenes[i].objects[specs[i].box - 1].shape for i in range(n))
 t = time.perf_counter()
-results = pick_lift(device, arm.robot, worlds, specs, hand, motion=OB15_MOTION)
+results = pick_lift(device, arm.robot, worlds, specs, hand, motion=arm.motion)
 done = [r for r in results if r.demo is not None]
 print(f"pick_lift: {len(done)}/{n} in {time.perf_counter() - t:.2f} s (task objects: {dict(shapes)}; "
       f"{np.mean([len(s.objects) for s in scenes]):.1f} objects a scene)")

@@ -81,3 +81,34 @@ print(f"  frames outside the URDF limits (clipped): {np.mean(np.any((arm.lerobot
 print("  first episodes (ep, x, y, z, tilt deg, gripper):")
 for row in low[:8]:
     print("   ", np.round(row[:6], 3).tolist())
+# Is the lowest point the arm at rest (an episode's first/last frame) rather than the table?
+d_start, d_end, d_rest = [], [], []
+for e in np.unique(ep):
+    idx = np.flatnonzero(ep == e)
+    k = idx[np.argmin(p[idx, 2])]
+    d_start.append(np.linalg.norm(p[k] - p[idx[0]]))
+    d_end.append(np.linalg.norm(p[k] - p[idx[-1]]))
+print(f"  lowest point vs the episode's first / last hand point: median {np.median(d_start) * 100:.1f} / "
+      f"{np.median(d_end) * 100:.1f} cm apart; start hand at x {np.median([p[np.flatnonzero(ep == e)[0], 0] for e in np.unique(ep)]):.2f}, "
+      f"z {np.median([p[np.flatnonzero(ep == e)[0], 2] for e in np.unique(ep)]):.3f}")
+# Grasps: frames where the gripper changes fastest (closing or opening), away from the first and
+# last second of the episode.
+g_frames = []
+for e in np.unique(ep):
+    idx = np.flatnonzero(ep == e)[30:-30]
+    if len(idx) > 2:
+        dg = np.abs(np.diff(grip[idx]))
+        g_frames.append(idx[np.argmax(dg)])
+g = np.array(g_frames)
+print(f"  at each episode's fastest gripper change: hand x {np.median(p[g, 0]):.2f}, y {np.median(p[g, 1]):.2f}, "
+      f"z {np.median(p[g, 2]):.3f} (IQR {np.subtract(*np.percentile(p[g, 2], [75, 25])):.3f}); finger tilt "
+      f"percentiles 50/75/90/95 = {np.percentile(tilt[g], [50, 75, 90, 95]).round(0).tolist()} deg")
+# Near the table: every frame within 2 cm of its episode's lowest point (grasps, releases,
+# pushes), for the reach test's tilt allowance.
+near = np.zeros(len(p), dtype=bool)
+for e in np.unique(ep):
+    idx = np.flatnonzero(ep == e)
+    near[idx] = p[idx, 2] < p[idx, 2].min() + 0.02
+t = tilt[near]
+print(f"  finger tilt near the table ({near.sum()} frames): percentiles 50/75/90/95 = "
+      f"{np.percentile(t, [50, 75, 90, 95]).round(0).tolist()} deg")
