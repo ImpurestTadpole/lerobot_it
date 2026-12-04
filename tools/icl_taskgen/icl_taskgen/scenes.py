@@ -83,6 +83,7 @@ def reach_map(
     heights: tuple[float, ...] = (0.015, 0.05, 0.10),
     device: bp.Device | None = None,
     ik: bp.IkOptions = OB15_MOTION.goal_ik,
+    pitches: tuple[float, ...] = (0.0,),
 ) -> ReachMap:
     """IK for a top-down hand at each of `heights` above every cell of the table (a pick passes
     from its grasp up to its approach point), at `yaws` yaws over half a turn (a parallel gripper
@@ -93,15 +94,20 @@ def reach_map(
     ys = np.arange(table.y[0] + cell / 2, table.y[1], cell)
     yaw_list = np.linspace(-np.pi / 2, np.pi / 2, yaws, endpoint=False)
     worlds = device.upload([bp.World([table.obstacle()])])
-    ok = np.ones((len(xs), len(ys), len(yaw_list)), dtype=bool)
-    for h in heights:
-        z = table.top_z + h
-        problems = [
-            bp.IkProblem(0, bp.Pose((float(x), float(y), z), down_quat(float(a))))
-            for x in xs for y in ys for a in yaw_list
-        ]
-        result = bp.solve_ik(device, worlds, problems, ik)
-        ok &= np.asarray(result.success).any(axis=1).reshape(len(xs), len(ys), len(yaw_list))
+    # A cell and yaw count if, for some pitch (tilted about the closing axis), every height solves.
+    ok = np.zeros((len(xs), len(ys), len(yaw_list)), dtype=bool)
+    for p in pitches:
+        turn = bp.Pose((0.0, 0.0, 0.0), (0.0, float(np.sin(p / 2)), 0.0, float(np.cos(p / 2))))
+        ok_p = np.ones_like(ok)
+        for h in heights:
+            z = table.top_z + h
+            problems = [
+                bp.IkProblem(0, bp.Pose((float(x), float(y), z), down_quat(float(a))).mul_pose(turn))
+                for x in xs for y in ys for a in yaw_list
+            ]
+            result = bp.solve_ik(device, worlds, problems, ik)
+            ok_p &= np.asarray(result.success).any(axis=1).reshape(len(xs), len(ys), len(yaw_list))
+        ok |= ok_p
     return ReachMap(table, arm.lift_m, xs, ys, yaw_list, ok, tuple(heights))
 
 

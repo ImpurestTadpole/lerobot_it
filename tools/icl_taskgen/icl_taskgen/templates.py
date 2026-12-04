@@ -41,6 +41,9 @@ class Motion:
     goal_ik: bp.IkOptions = field(default_factory=lambda: IK5)
     line: bp.PoseTolerance = field(default_factory=lambda: bp.PoseTolerance.axis_aligned(0.001, 0.05))
     lift: bp.PoseTolerance = field(default_factory=lambda: bp.PoseTolerance.axis_aligned(0.002, 0.25))
+    # Grasps tilted about the closing axis (radians), tried in this order after each top-down
+    # grasp's own: the pads still close across the same faces, the approach comes in at an angle.
+    grasp_pitches: tuple[float, ...] = (0.0,)
 
     @property
     def plan(self) -> bp.PlanOptions:
@@ -98,6 +101,22 @@ def top_down(grasps: tuple[bp.Pose, ...], box: bp.Obstacle) -> list[bp.Pose]:
     return keep
 
 
+def tilted(grasps: list[bp.Pose], pitches: tuple[float, ...]) -> list[bp.Pose]:
+    """Each grasp turned by each pitch about its closing axis (hand y, through the grasp point):
+    the fingers lean while the pads keep to the same faces. Smallest tilt first."""
+    out = []
+    for p in sorted(pitches, key=abs):
+        turn = bp.Pose((0.0, 0.0, 0.0), (0.0, float(np.sin(p / 2)), 0.0, float(np.cos(p / 2))))
+        out += [g.mul_pose(turn) for g in grasps]
+    return out
+
+
+def _back(pose: bp.Pose, d: float) -> bp.Pose:
+    """`pose` moved `d` back along its own z, against the fingers: the start of a straight move in
+    (straight up for a top-down grasp, along the fingers for a tilted one)."""
+    return pose.mul_pose(bp.Pose((0.0, 0.0, -d), (0.0, 0.0, 0.0, 1.0)))
+
+
 def _shift(pose: bp.Pose, dz: float) -> bp.Pose:
     p = np.asarray(pose.position, dtype=np.float64) + (0.0, 0.0, dz)
     return bp.Pose(tuple(p), pose.rotation)
@@ -127,15 +146,16 @@ def pick_lift(
     grasp_options: bp.ShapeGraspOptions | None = None,
     motion: Motion = SO101_MOTION,
 ) -> list[PickResult]:
-    """Pick up and lift each spec's box, all specs batched per stage. Tries each top-down grasp
-    in turn, until one gets through or none is left."""
+    """Pick up and lift each spec's box, all specs batched per stage. Tries each top-down grasp, then
+    the same grasps tilted by `motion.grasp_pitches`, until one gets through or none is left. The
+    straight move in follows the fingers; the lift is straight up."""
     grasp_options = grasp_options or bp.ShapeGraspOptions(floor=0.005)
     results = [PickResult(s) for s in specs]
     candidates: list[list[bp.Pose]] = []
     for r in results:
         box = worlds[r.spec.world].obstacles[r.spec.box]
         try:
-            candidates.append(top_down(bp.grasps(box, hand, grasp_options), box))
+            candidates.append(tilted(top_down(bp.grasps(box, hand, grasp_options), box), motion.grasp_pitches))
         except bp.Error as e:
             candidates.append([])
             r.stage, r.reason = "grasps", str(e)
@@ -163,7 +183,7 @@ def pick_lift(
             goals[i] = (g, box.pose.mul_pose(g))
         planned = bp.plan(
             device, free,
-            [bp.PlanProblem(specs[i].world, specs[i].start, _shift(goals[i][1], specs[i].approach)) for i in pending],
+            [bp.PlanProblem(specs[i].world, specs[i].start, _back(goals[i][1], specs[i].approach)) for i in pending],
             motion.plan,
         )
         ok_plan = {}
@@ -349,7 +369,7 @@ def pick_place(
     lowered = _follow(device, lower_w, list(carried), results, "lower", lambda i: bp.ToolPath(
         specs[i].world, np.asarray(carried[i])[-1], [hand_at_place(i)], tolerance=motion.lift, holding=held(i)))
     retreats = _follow(device, retreat_w, list(lowered), results, "retreat", lambda i: bp.ToolPath(
-        specs[i].world, np.asarray(lowered[i])[-1], [_shift(hand_at_place(i), specs[i].approach)],
+        specs[i].world, np.asarray(lowered[i])[-1], [_back(hand_at_place(i), specs[i].approach)],
         tolerance=motion.lift))
     for i in retreats:
         s, g, speed = specs[i], picks[i].grasp, specs[i].pick.speed_scale

@@ -78,10 +78,12 @@ class Ob15Arm:
         from .templates import Motion  # templates imports nothing from here; avoid a cycle anyway
 
         tilt = float(np.radians(self.cfg["motion"]["tilt_deg"]))
+        pitches = tuple(float(np.radians(p)) for p in self.cfg["motion"].get("grasp_pitches_deg", [0]))
         return Motion(
             bp.IkOptions(seeds=self.cfg["ik"]["seeds"], iterations=self.cfg["ik"]["iterations"], rotation_tolerance=tilt),
             bp.PoseTolerance.axis_aligned(0.001, tilt),
             bp.PoseTolerance.axis_aligned(0.002, tilt),
+            pitches,
         )
 
     def base_pose(self) -> bp.Pose:
@@ -177,4 +179,28 @@ def load(config: str | Path | dict, lift_mm: float | None = None, refit: bool = 
     if not spheres.exists() or refit:
         spheres.parent.mkdir(parents=True, exist_ok=True)
         robot.collision_model.save(str(spheres))
+    check = [tuple(p) for p in (r.get("check_pairs") or [])]
+    if check:
+        robot = _check_pairs(robot, urdf, options, check)
     return Ob15Arm(robot, cfg, arm, lift_m, urdf)
+
+
+def _check_pairs(robot: bp.Robot, urdf: Path, options: bp.RobotOptions, pairs: list[tuple[str, str]]) -> bp.Robot:
+    """Reload `robot` with `pairs` checked: out of the collision model's ignore list and out of the
+    SRDF's disabled collisions (which would ignore them again at load). config robot.check_pairs:
+    ignored pairs whose meshes can meet within the limits (scripts/unignore_meeting_pairs.py)."""
+    import json
+
+    model = json.loads(robot.collision_model.to_json())
+    ignore = model.get("self_collision_ignore", {})
+    drop = {frozenset(p) for p in pairs}
+    for a in list(ignore):
+        ignore[a] = [b for b in ignore[a] if frozenset((a, b)) not in drop]
+        if not ignore[a]:
+            del ignore[a]
+    srdf = options.srdf or ""
+    for a, b in pairs:
+        for x, y in ((a, b), (b, a)):
+            srdf = re.sub(rf'<disable_collisions\s+link1="{re.escape(x)}"\s+link2="{re.escape(y)}"[^>]*/>', "", srdf)
+    options = options.replace(collision_model=bp.CollisionModel.from_json(json.dumps(model)), srdf=srdf)
+    return bp.Robot.load(str(urdf), options)

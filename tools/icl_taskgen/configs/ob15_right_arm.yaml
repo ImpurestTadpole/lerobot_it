@@ -27,6 +27,32 @@ robot:
     gantry: 0.012
     "{arm}_arm_link_2": 0.008
     "{arm}_arm_link_3": 0.008
+  # Ignored pairs whose meshes can meet within the limits (scripts/unignore_meeting_pairs.py):
+  # checked, so planning keeps them apart (needed before any two-arm work). Of the 20 it found, two
+  # stay ignored: imu - lidar (both fixed to base_link, mounted touching: no motion can make them
+  # collide, and checking them makes every configuration self-colliding), and right_arm_link_1 -
+  # right_arm_link_3 (their exact meshes touch at the home pose, all joints 0 = the calibrated middle,
+  # which the real arm holds collision-free: a URDF geometry mismatch, like the gantry contacts in
+  # recorded poses; revisit with the shoulder-pan axis measurement).
+  check_pairs:
+    - [head_pan, right_arm_link_4]
+    - [head_tilt, right_arm_link_4]
+    - [left_arm_link_1, right_pinc_open_base_link]
+    - [left_arm_link_1, right_pinc_open_left_arm]
+    - [left_arm_link_1, right_pinc_open_left_finger]
+    - [left_arm_link_1, right_pinc_open_right_arm]
+    - [left_arm_link_1, right_pinc_open_right_finger]
+    - [left_arm_link_2, right_pinc_open_base_link]
+    - [left_arm_link_2, right_pinc_open_left_arm]
+    - [left_arm_link_2, right_pinc_open_left_finger]
+    - [left_arm_link_2, right_pinc_open_right_arm]
+    - [left_arm_link_2, right_pinc_open_right_finger]
+    - [left_arm_link_2, right_wrist_camera]
+    - [left_arm_link_3, right_pinc_open_base_link]
+    - [left_arm_link_3, right_pinc_open_left_arm]
+    - [left_arm_link_3, right_pinc_open_right_arm]
+    - [left_arm_link_3, right_pinc_open_right_finger]
+    - [right_arm_link_1, right_pinc_open_left_finger]
   arm: right  # the arm that moves; the other is held at `other_arm_rest`
 
   # Hand frame: on the PincOpen base, fingers along its +x. batchplan's hands take z along the
@@ -101,6 +127,9 @@ motion:
   # percentile 30 deg (keys_into_bowl), 33 (block_passing_gv), 48 (cleaning_up_brackets, looser).
   # The lowest points lie on one table plane, z 0.597-0.623 m in base_link, 10-14 cm forward.
   tilt_deg: 33
+  # Grasps tilted about the closing axis, tried after the top-down one (degrees): the real arm's
+  # fingers lean 30-48 deg from vertical near the table at the 90th percentile.
+  grasp_pitches_deg: [0, 20, -20, 40, -40]
 
 ik:
   seeds: 256
