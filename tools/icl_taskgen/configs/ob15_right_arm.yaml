@@ -82,6 +82,10 @@ mapping:
     # robot_type ob15 datasets (scripts/real_ranges.py), +-5 deg, in LeRobot degrees. Replace the
     # URDF's (shoulder_lift reached -107.7 deg against a URDF -101.8).
     limits_deg: [[-68.4, 55.2], [-112.7, 70.3], [-78.8, 95.3], [-73.1, 157.5], [-36.1, 50.4]]
+  # Left arm CONFIRMED 2026-12-04 by the same static check (at /joint_states
+  # [-0.028, 1.764, 1.476, 1.590, 0.158]: fingertips forward of and below the shoulder, fingers
+  # down = option A, as published): joints 2, 3, 4 right; joints 1 and 5 still unverified. The
+  # URDF mirrors joint 4's axis between the arms, so the two arms' joint 4 signs differ.
   left:
     directions: [1, -1, 1, 1, 1]
 
