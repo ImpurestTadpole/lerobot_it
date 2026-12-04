@@ -54,10 +54,13 @@ gripper:
   urdf_open: -2.44
   urdf_closed: 0.0
   # Measured on the real gripper (Step 2): pad gap in mm at a LeRobot gripper.pos value.
-  open_mm: null     # FILL IN (N)
-  open_pos: null    # FILL IN (A): gripper.pos where the gap is open_mm
-  closed_mm: null   # FILL IN (M)
-  closed_pos: null  # FILL IN (B): gripper.pos where the gap is closed_mm
+  # Polarity from the real wrist images (scripts/wrist_camera_check.py, keys_into_bowl frames 18195
+  # and 1753): gripper.pos 0 = fingers wide open, 99 = pads touching. The gaps in mm are still to
+  # measure.
+  open_mm: null     # FILL IN (N): pad gap at open_pos
+  open_pos: 0
+  closed_mm: null   # FILL IN (M): pad gap at closed_pos
+  closed_pos: 100
 
 mapping:
   # URDF rad = direction * radians(LeRobot deg), per joint shoulder_pan, shoulder_lift,
@@ -109,3 +112,24 @@ ik:
 fk_check: []
 #  - pos_deg: [0, 0, 0, 0, 0]
 #    fingertips_m: [0.0, 0.0, 0.0]
+
+cameras:
+  # Right wrist camera (Innomaker U20CAM-1080P on PincOpen's Camera_basement), from PincOpen's
+  # pincopen_assembly.STEP (scripts/cad_extract.py): lens axis through the board's 28 x 28 mm hole
+  # centre, lens front at assembly (-19.5, 0, 61.17) mm; the assembly frame is
+  # {arm}_pinc_open_base_link shifted 53.5 mm along x. Frame convention: x = optical axis (toward
+  # the fingers, 25 deg down), z = image up, y = image left. Checked by rendering at recorded poses
+  # against the real wrist images (data/wrist_check/wrist_camera_comparison.png): the fingers land
+  # where they are, upright. Equivalent on {arm}_arm_link_5: xyz [0.0421, 0, 0.0612], same rpy. The
+  # URDF's own {arm}_wrist_camera joint agrees to ~2.5 mm and <1 deg.
+  right_wrist:
+    parent: "{arm}_pinc_open_base_link"
+    xyz: [0.0340, 0.0, 0.0612]
+    rpy: [0.0, 0.4363, 0.0]
+    width: 640
+    height: 360
+    # Spec 103 deg horizontal / 130 deg diagonal (manufacturer); a buyer reports ~50 deg, but at 50
+    # deg the rendered pads are about twice their real size, at 103 they match. The lens is wide angle
+    # with visible barrel distortion that a pinhole render does not reproduce near the edges.
+    fov_h_deg: 103
+
