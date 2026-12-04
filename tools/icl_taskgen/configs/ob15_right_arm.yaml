@@ -5,7 +5,9 @@ robot:
   # The description bringup.launch.py uses, expanded with xacro (ROS 2 Humble). The SO-101-style
   # arms and the PincOpen gripper meshes resolve through package_dirs (ob15_description,
   # pinc_open_driver).
-  xacro: /home/owen/ros2_ws/src/ob15_description/urdf/ob15.xacro
+  # The Jetson's copy (scp from 10.0.0.79, 2026-12-03): camera pitch +0.169 rad (2026-12-02 fix).
+  # Its $(find ob15_description) includes (PincOpen gripper) resolve to ~/ros2_ws, identical files.
+  xacro: /home/owen/ob15_description_jetson/urdf/ob15.xacro
   ros_setup: [/opt/ros/humble/setup.bash, /home/owen/ros2_ws/install/setup.bash]
   package_dirs: [/home/owen/ros2_ws/src]
   srdf: /home/owen/ros2_ws/src/ob15_moveit_config/config/ob15.srdf
