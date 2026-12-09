@@ -101,8 +101,7 @@ from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
 from lerobot.common.control_utils import sanity_check_dataset_robot_compatibility
-from lerobot.configs import parser
-from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.configs import DatasetRecordConfig, parser
 from lerobot.datasets import (
     LeRobotDataset,
     VideoEncodingManager,
@@ -111,13 +110,13 @@ from lerobot.datasets import (
     safe_stop_image_writer,
 )
 from lerobot.processor import (
+    KeyboardToBaseActionProcessorStep,
     RobotAction,
     RobotObservation,
     RobotProcessorPipeline,
     make_default_processors,
     make_default_teleop_action_processor,
 )
-from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
@@ -126,7 +125,9 @@ from lerobot.robots import (  # noqa: F401
     bi_rebot_b601_follower,
     bi_so_follower,
     bi_yam_follower,
+    check_control_rate,
     earthrover_mini_plus,
+    episode_ended,
     gem_follower,
     hope_jr,
     koch_follower,
@@ -139,10 +140,10 @@ from lerobot.robots import (  # noqa: F401
     rebot_b601_follower,
     sim_robot,
     so_follower,
+    start_episode,
     unitree_g1 as unitree_g1_robot,
     yam_follower,
 )
-from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
@@ -170,10 +171,7 @@ from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.keyboard_input import init_keyboard_listener
-from lerobot.utils.utils import (
-    init_logging,
-    log_say,
-)
+from lerobot.utils.utils import init_logging, log_say
 from lerobot.utils.visualization_utils import (
     init_visualization,
     log_visualization_data,
@@ -423,10 +421,10 @@ def record_loop(
             # Action can eventually be clipped using `max_relative_target`,
             # so action actually sent is saved in the dataset. action = postprocessor.process(action)
             # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
-            _sent_action = robot.send_action(robot_action_to_send)
-
-        # Use the actually sent action for logging (includes normalization, clipping, etc.)
-        action_values = _sent_action
+            sent_action = robot.send_action(robot_action_to_send)
+            # Opted-in drivers record returned commands after clamping; others keep the teleop action.
+            if robot.record_sent_action:
+                action_values = sent_action
 
         # Write to dataset
         if dataset is not None:

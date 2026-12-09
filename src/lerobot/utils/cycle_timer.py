@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import ClassVar
 
-from lerobot.utils.robot_utils import precise_sleep
+from .robot_utils import precise_sleep
 
 logger = logging.getLogger(__name__)
 
