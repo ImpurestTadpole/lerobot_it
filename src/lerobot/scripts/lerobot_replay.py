@@ -69,7 +69,6 @@ from lerobot.robots import (  # noqa: F401
     ob15_arms,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
     sim_robot,
     so_follower,
