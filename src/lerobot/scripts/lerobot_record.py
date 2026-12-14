@@ -699,8 +699,7 @@ def record(
         else:
             reserved_keys = {
                 key
-                for step in teleop_action_processor.steps
-                if isinstance(step, KeyboardToBaseActionProcessorStep)
+                for step in teleop_action_processor.get_steps(KeyboardToBaseActionProcessorStep)
                 for key in (step.key_bindings or {}).values()
             }
             listener, events = init_keyboard_listener(reserved_keys=reserved_keys)
