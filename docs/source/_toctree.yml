@@ -111,6 +111,8 @@
     title: DM05
   - local: cosmos3
     title: Cosmos3
+  - local: third_party_policies
+    title: Third-Party Policies
   title: "Policies"
 - sections:
   - local: reward_scoring
