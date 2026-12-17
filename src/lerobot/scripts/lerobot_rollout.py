@@ -187,7 +187,9 @@ from lerobot.configs import parser
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
+    asimov,
     bi_gem_follower,
+    bi_metal_follower,
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
@@ -197,6 +199,7 @@ from lerobot.robots import (  # noqa: F401
     hope_jr,
     koch_follower,
     lekiwi,
+    metal_follower,
     ob15,
     ob15_arms,
     omx_follower,
@@ -217,6 +220,7 @@ from lerobot.rollout import (
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
+    bi_metal_leader,
     bi_openarm_leader,
     bi_openarm_mini,
     bi_rebot_102_leader,
@@ -226,6 +230,7 @@ from lerobot.teleoperators import (  # noqa: F401
     homunculus,
     keyboard,
     koch_leader,
+    metal_leader,
     omx_leader,
     openarm_leader,
     openarm_mini,

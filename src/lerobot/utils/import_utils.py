@@ -154,6 +154,7 @@ _motorbridge_smart_servo_available = is_package_available(
 )
 _unitree_sdk_available = is_package_available("unitree-sdk2py", "unitree_sdk2py")
 _odrive_available = is_package_available("odrive")
+_menlo_sdk_available = is_package_available("menlo-sdk", import_name="menlo")
 
 
 def _check_pyrealsense2_available() -> bool:
@@ -162,7 +163,8 @@ def _check_pyrealsense2_available() -> bool:
     Uses a direct import test rather than relying solely on dist-info metadata.
     This handles system-installed packages (e.g. from ROS/apt) that lack a
     pip dist-info directory, and guards against GLIBC/ABI mismatches where
-    the dist-info exists but the .so crashes on load.
+    the dist-info exists but the .so crashes on load. Checked under either
+    the regular or macOS-specific ("pyrealsense2-macosx") distribution name.
     """
     try:
         import pyrealsense2  # noqa: F401
