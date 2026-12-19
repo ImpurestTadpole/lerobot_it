@@ -1,0 +1,3 @@
+# eFlesh fingertip boards (Adafruit QT Py RP2040), matched by serial so the USB socket doesn't matter.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", ATTRS{serial}=="DF63B83123410F2B", SYMLINK+="ob15_tactile_left"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", ATTRS{serial}=="DF63B831239D442D", SYMLINK+="ob15_tactile_right"
