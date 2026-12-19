@@ -4,16 +4,24 @@
 
 See `HARDWARE.md`. The udev rules are written but not installed. No motors were used.
 
-## Gate 1: bench test - not run
+## Gate 1: bench test - in progress
 
-Expected from earlier tests (18-19 Dec, other tools). These are not Gate 1 results.
+Hands-off noise test on the Jetson, 60 s per side, 19 Dec 2026, installed (100 kHz) firmware. Run remotely, so "nobody
+touching the pads" is assumed; the low noise and drift fit that.
 
-| Check | Needed | Seen so far | Expectation |
-|---|---|---|---|
-| Rate | >= 100 Hz | 79.6 / 80.0 Hz | **Fails** with the installed firmware |
-| Jitter | < 20 % | not measured | unknown |
-| Light touch | > 10 x noise | noise std about 2-4 uT; light touch not measured | unknown |
-| Clipping | none | highest reading 5,754 uT, under 5 % of full scale | should pass |
+| Check | Needed | Left | Right | Result |
+|---|---|---|---|---|
+| Rate | >= 100 Hz | 79.6 Hz | 80.0 Hz | **FAIL** |
+| Jitter | < 20 % | 4 % | 4 % | PASS |
+| Longest gap | - | 13 ms | 13 ms | |
+| Bad bytes | - | 0 | 0 | |
+| Noise std, worst axis | - | 3.95 uT | 3.73 uT | |
+| Drift over 60 s, worst axis | - | 3.3 uT | 1.6 uT | |
+| Light touch | > 10 x noise std | not run | not run | needs Owen |
+| Clipping on a hard press | none | not run | not run | needs Owen |
+
+Noise is about 2.3 uT on x and y and 3.7 uT on z, so a light touch must reach about 23 uT (x, y) or 37 uT (z).
+Highest reading in earlier tests: 5,754 uT, under 5 % of full scale, so clipping is unlikely.
 
 Likely fix for the rate: `~/eFlesh/arduino/10X_eflesh_stream_rp2040_400k`, the same firmware with the I2C clock at
 400 kHz, as in the stock firmware. It compiles; it has not been flashed or tried. The faster clock tolerates long
@@ -25,7 +33,7 @@ To run, for each side, with the gripper powered off or still and nothing else us
     python tools/tactile/bench.py log    --side left --out left.csv
     python tools/tactile/bench.py report left.csv
 
-`bench.py` was tested against a simulated board only (good data, slow rate, clipping).
+`noise` has run on both real boards. `log` and `report` were tested against a simulated board only.
 
 ## Gate 2: on-gripper characterisation - not run
 
