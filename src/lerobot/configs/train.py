@@ -425,8 +425,8 @@ class TrainPipelineConfig(HubMixin):
             else:
                 self.rabc_progress_path = f"hf://datasets/{repo_id}/sarm_progress.parquet"
 
-        if self.save_checkpoint_to_hub and not (self.policy is not None and self.policy.repo_id):
-            raise ValueError("save_checkpoint_to_hub requires --policy.repo_id.")
+        if self.save_checkpoint_to_hub and (self.is_reward_model_training or not active_cfg.repo_id):
+            raise ValueError("save_checkpoint_to_hub requires --policy.repo_id on a policy training run.")
 
         self._validate_distributed()
 
