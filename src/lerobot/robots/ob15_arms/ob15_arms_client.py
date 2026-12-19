@@ -48,11 +48,16 @@ class OB15ArmsClient(OB15Client):
     @property
     def _state_order(self) -> tuple[str, ...]:
         # Drives the `observation.state` vector too, so it excludes the base velocities.
-        return tuple(arms_state_features(self._state_ft).keys())
+        return (*arms_state_features(self._state_ft), *self._tactile_ft)
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
-        return {**arms_state_features(self._state_ft), **self._cameras_ft, **self._depth_cameras_ft}
+        return {
+            **arms_state_features(self._state_ft),
+            **self._tactile_ft,
+            **self._cameras_ft,
+            **self._depth_cameras_ft,
+        }
 
     @cached_property
     def action_features(self) -> dict[str, type]:

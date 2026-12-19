@@ -19,6 +19,7 @@ from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
 from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
 
 from ..config import RobotConfig
+from .gripper_tactile import OB15TactileConfig
 from .lift_axis import LiftAxisConfig
 
 
@@ -201,6 +202,11 @@ class OB15Config(RobotConfig):
     # gantry.height_mm (target mm) or gantry.vel; recorded as observation + action.
     lift_axis: LiftAxisConfig = field(default_factory=LiftAxisConfig)
 
+    # eFlesh fingertip sensing on both PincOpen grippers (see gripper_tactile.py). Enable with
+    # --robot.tactile.enabled=true; --robot.tactile.left.enabled=false leaves one arm out. Adds
+    # left_tactile_* / right_tactile_* to the observation, never to the action.
+    tactile: OB15TactileConfig = field(default_factory=OB15TactileConfig)
+
     teleop_keys: dict[str, str] = field(
         default_factory=lambda: {
             # Movement
@@ -278,6 +284,9 @@ class OB15ClientConfig(RobotConfig):
     )
     cameras: dict[str, CameraConfig] = field(default_factory=ob15_cameras_config)
     lift_axis: LiftAxisConfig = field(default_factory=LiftAxisConfig)
+    # Same flags as on the host (--robot.tactile.enabled, .left.enabled, ...) so both ends agree on
+    # observation.state. Only the layout is used here: the boards are opened by the host.
+    tactile: OB15TactileConfig = field(default_factory=OB15TactileConfig)
     polling_timeout_ms: int = 15
     connect_timeout_s: int = 5
     # Fields read by OB15Client but previously missing here, which made the client crash on

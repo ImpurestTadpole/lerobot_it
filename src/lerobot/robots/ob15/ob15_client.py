@@ -28,6 +28,7 @@ from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnected
 
 from ..robot import Robot
 from .config_ob15 import OB15ClientConfig
+from .gripper_tactile import ob15_tactile_features
 
 
 class OB15Client(Robot):
@@ -56,6 +57,7 @@ class OB15Client(Robot):
         self.last_frames = {}
 
         self.last_remote_state = {}
+        self._tactile_missing: list[str] = []  # features the latest host message lacked
 
         # Define three speed levels and a current index
         self.speed_levels = [
@@ -92,8 +94,14 @@ class OB15Client(Robot):
         return dict.fromkeys(keys, float)
 
     @cached_property
+    def _tactile_ft(self) -> dict[str, type]:
+        """Fingertip features (observation only); must match the host's tactile flags."""
+        return ob15_tactile_features(self.config.tactile)
+
+    @cached_property
     def _state_order(self) -> tuple[str, ...]:
-        return tuple(self._state_ft.keys())
+        """Order of the ``observation.state`` vector (the action vector follows ``_state_ft``)."""
+        return (*self._state_ft, *self._tactile_ft)
 
     @cached_property
     def _cameras_ft(self) -> dict[str, tuple[int, int, int]]:
@@ -110,7 +118,7 @@ class OB15Client(Robot):
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
-        return {**self._state_ft, **self._cameras_ft, **self._depth_cameras_ft}
+        return {**self._state_ft, **self._tactile_ft, **self._cameras_ft, **self._depth_cameras_ft}
 
     @cached_property
     def action_features(self) -> dict[str, type]:
@@ -228,6 +236,7 @@ class OB15Client(Robot):
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         """Extracts frames, and state from the parsed observation."""
 
+        self._tactile_missing = [key for key in self._tactile_ft if key not in observation]
         flat_state = {key: observation.get(key, 0.0) for key in self._state_order}
 
         state_vec = np.array([flat_state[key] for key in self._state_order], dtype=np.float32)
@@ -293,6 +302,12 @@ class OB15Client(Robot):
             raise DeviceNotConnectedError("LeKiwiClient is not connected. You need to run `robot.connect()`.")
 
         frames, obs_dict = self._get_data()
+        if self._tactile_missing:
+            # Never fill these with zeros silently: the host always sends them when its sensors are enabled.
+            raise ValueError(
+                f"The host sends no values for {len(self._tactile_missing)} tactile features (first: "
+                f"{self._tactile_missing[0]}). Start the host with the same tactile settings, or disable them here."
+            )
 
         # Loop over each configured camera (color and, when enabled, depth)
         for cam_name, frame in frames.items():
@@ -364,9 +379,9 @@ class OB15Client(Robot):
         self.zmq_cmd_socket.send_string(json.dumps(action))  # action is in motor space
 
         # TODO(Steven): Remove the np conversion when it is possible to record a non-numpy array value
-        actions = np.array([action.get(k, 0.0) for k in self._state_order], dtype=np.float32)
+        actions = np.array([action.get(k, 0.0) for k in self._state_ft], dtype=np.float32)
 
-        action_sent = {key: actions[i] for i, key in enumerate(self._state_order)}
+        action_sent = {key: actions[i] for i, key in enumerate(self._state_ft)}
         action_sent["action"] = actions
         return action_sent
 

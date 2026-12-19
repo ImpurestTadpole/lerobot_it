@@ -1,0 +1,611 @@
+"""eFlesh fingertip tactile sensing for the OB15 PincOpen gripper, with gripper-position
+crosstalk correction.
+
+Hardware: one QT Py RP2040 running the 10X eFlesh firmware streams both fingertips
+(10 MLX90393 chips = 2 fingers x 5) as fixed 162-byte records: 10 x (t, x, y, z) float32
+little-endian + b"\\r\\n", ~80 records/s.
+
+Problem it solves: each fingertip's magnets reach the *other* fingertip's sensor board as
+the gripper closes (measured 2026-12-16: ~0 in the open half, >25 from servo position
+~1600, ~500-550 at full close - larger than a firm press). That interference depends only
+on the gripper position, so it is removed with a lookup table made by
+eFlesh/tools/gripper_drive_sweep.py (gripper_xtalk_table_<label>.npz: expected no-touch
+x/y/z of every chip every 10 servo ticks).
+
+    corrected = reading - baseline_open - (table(pos) - table(open))
+
+baseline_open is each chip's reading at the open end with nothing touching. It is taken
+at the first reading and then re-zeroed automatically whenever the gripper is in the open
+region (pos < rezero_below, where crosstalk is ~0) and that finger is not pressed - this
+also removes slow drift and the small offsets seen when a pad shifts in its mount.
+
+Output per gripper: 30 floats "tactile_f<finger>c<chip>.<x|y|z>" (finger 1 = chips 0-4 on
+the STEMMA QT socket, finger 2 = chips 5-9 on the SDA/SCL pads), plus "tactile_f<f>.force"
+(largest corrected |change| over that finger's chips) and "tactile_f<f>.touch" if enabled.
+
+``OB15Tactile`` runs one ``GripperTactile`` + ``ContactStop`` per arm for the robot classes; its
+keys carry the arm name: "left_tactile_f1c0.x", "right_tactile_f2.force", ...
+
+No LeRobot imports, so tools outside LeRobot (e.g. the arrow-key viewer) can use it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import struct
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+PER_FINGER = 5
+AXES = ("x", "y", "z")
+
+
+@dataclass
+class GripperTactileConfig:
+    enabled: bool = False
+    # QT Py RP2040 by serial number - never /dev/ttyACM*, the arm buses use those.
+    port: str = "/dev/serial/by-id/usb-Adafruit_QT_Py_RP2040_DF63B83123410F2B-if00"
+    num_mags: int = 10
+    # Crosstalk table from eFlesh/tools/gripper_drive_sweep.py. Empty = no position
+    # correction (re-zeroed readings only).
+    table_path: str = str(Path.home() / "eFlesh/tools/gripper_xtalk_table_new_tips.npz")
+    # Motor whose position the table is keyed on (the PincOpen gripper, servo ID 6).
+    gripper_motor: str = "left_arm_gripper"
+    # Servo Homing_Offset when the table was recorded. If LeRobot calibration writes a
+    # different offset, Present_Position shifts by the difference; this undoes it.
+    table_homing_offset: int | None = None  # None = use the value stored in the table file
+    # Re-zero while the gripper is more open than this (raw servo ticks; crosstalk ~0 there).
+    rezero_below: int = 1500
+    rezero_rate: float = 0.05  # per observation; ~1 s time constant at 30 Hz
+    # Don't re-zero a finger while it is pressed: corrected |change| above this = touch.
+    touch_deadband: float = 40.0
+    # ...unless its reading has been STEADY that long (open gripper): a pad that has
+    # settled to a new rest shape after a squeeze sits still, a touch doesn't. Without
+    # this the zero locked up once the offset passed touch_deadband (seen 2026-12-16: both
+    # fingers stuck at ~110-140 for hours). steady_band = max per-chip wander allowed.
+    steady_s: float = 1.5
+    steady_band: float = 15.0
+    add_force: bool = True  # also adds tactile_f<f>.force and tactile_f<f>.touch
+    stale_timeout_s: float = 0.5
+    # Touch threshold, position-dependent: the crosstalk correction leaves an error that
+    # grows with the crosstalk it removes (empty-gripper cycles 2026-12-16: leftover up to
+    # 26 / 53 / 98 where 112 / 271 / 661 was removed). A fixed 25 gave false touches near
+    # full close, so: threshold = touch_base + touch_xtalk_frac * crosstalk removed
+    # (~25 open, ~42 mid-stroke, ~66 at 3/4 closed, ~124 fully closed).
+    touch_base: float = 25.0
+    touch_xtalk_frac: float = 0.15
+    # Contact stop: while either finger's corrected force is above the limit, commands that
+    # would close the gripper further are replaced by its present position (opening is
+    # always allowed). Needs enabled=True. Units = corrected magnetometer change
+    # (150 ~ firm press; crosstalk is already removed, so closing on nothing reads ~0-50).
+    contact_stop: bool = True  # active only when enabled=True
+    contact_stop_limit: float = 1000.0  # stop closing above this force
+    contact_stop_release: float = 800.0  # closing allowed again once the force is below this
+    # Raw servo position grows as the PincOpen closes (941 open -> 2419 closed).
+    closed_is_high_raw: bool = True
+
+
+# Subclasses rather than default_factory(lambda: GripperTactileConfig(port=...)): when the CLI sets
+# one nested field (--robot.tactile.right.port=...), the others come from the class defaults.
+@dataclass
+class LeftGripperTactileConfig(GripperTactileConfig):
+    """Gripper 1, on the left arm (servo homing offset 477)."""
+
+    enabled: bool = True  # only takes effect with OB15TactileConfig.enabled
+
+
+@dataclass
+class RightGripperTactileConfig(GripperTactileConfig):
+    """Gripper 2, on the right arm (servo homing offset -1307)."""
+
+    enabled: bool = True  # only takes effect with OB15TactileConfig.enabled
+    port: str = "/dev/serial/by-id/usb-Adafruit_QT_Py_RP2040_DF63B831239D442D-if00"
+    table_path: str = str(Path.home() / "eFlesh/tools/gripper_xtalk_table_gripper2.npz")
+    gripper_motor: str = "right_arm_gripper"
+
+
+@dataclass
+class OB15TactileConfig:
+    """Fingertip sensing for both grippers. Robot and client take the same flags and must agree."""
+
+    # Off by default: enabling it adds values to observation.state (existing datasets / trained
+    # policies won't match) and lets the contact stop limit closing commands.
+    enabled: bool = False
+    # What goes into the observation, per gripper. The contact stop works the same either way.
+    #   "all"   - 34 values: x/y/z of all 10 chips, plus force and touch of both fingers
+    #   "force" - 4 values: force and touch of both fingers (fits policies with a small state)
+    features: str = "all"
+    left: LeftGripperTactileConfig = field(default_factory=LeftGripperTactileConfig)
+    right: RightGripperTactileConfig = field(default_factory=RightGripperTactileConfig)
+
+    def __post_init__(self):
+        if self.features not in ("all", "force"):
+            raise ValueError(f"tactile.features must be 'all' or 'force', got {self.features!r}")
+        if self.features == "force" and not all(cfg.add_force for cfg in self.arms().values()):
+            raise ValueError("tactile.features='force' needs add_force=true on every gripper in use")
+
+    def arms(self) -> dict[str, GripperTactileConfig]:
+        """The grippers in use, in feature order. Empty when disabled."""
+        if not self.enabled:
+            return {}
+        return {name: cfg for name, cfg in (("left", self.left), ("right", self.right)) if cfg.enabled}
+
+
+class ContactStop:
+    """Contact stop with a hold band. Above `limit` closing stops and the position is held;
+    closing is allowed again only once the force is below `release`. Opening always passes.
+
+    The hold point stays fixed while the force is inside the band (following the present
+    position there would slowly loosen the grip); above `limit` it can only move more open."""
+
+    def __init__(self, limit: float, release: float, closed_is_high: bool = True):
+        if release > limit:
+            raise ValueError(f"contact stop release ({release}) must not exceed the limit ({limit})")
+        self.limit, self.release, self.closed_is_high = limit, release, closed_is_high
+        self.hold: float | None = None
+
+    def update(self, goal: float, present: float, force: float) -> tuple[float, bool]:
+        """Returns (goal to send, stopped)."""
+        more_open = min if self.closed_is_high else max
+        if force > self.limit:
+            self.hold = present if self.hold is None else more_open(self.hold, present)
+        elif force < self.release:
+            self.hold = None
+        if self.hold is None:
+            return goal, False
+        closing = goal > self.hold if self.closed_is_high else goal < self.hold
+        return (self.hold, True) if closing else (goal, False)
+
+
+def tactile_feature_names(num_mags: int = 10, add_force: bool = True, prefix: str = "") -> list[str]:
+    names = []
+    for k in range(num_mags):
+        f, c = k // PER_FINGER + 1, k % PER_FINGER
+        names += [f"tactile_f{f}c{c}.{a}" for a in AXES]
+    if add_force:
+        names += [f"tactile_f{f + 1}.force" for f in range(num_mags // PER_FINGER)]
+        names += [f"tactile_f{f + 1}.touch" for f in range(num_mags // PER_FINGER)]
+    return [prefix + n for n in names]
+
+
+def ob15_tactile_features(config: OB15TactileConfig) -> dict[str, type]:
+    """Observation features of every gripper in use. The robot and the client both use this."""
+    names: list[str] = []
+    for arm, cfg in config.arms().items():
+        names += tactile_feature_names(cfg.num_mags, cfg.add_force, prefix=f"{arm}_")
+    if config.features == "force":
+        names = [n for n in names if n.endswith((".force", ".touch"))]
+    return dict.fromkeys(names, float)
+
+
+class CrosstalkTable:
+    """Expected no-touch reading of every chip vs raw gripper servo position."""
+
+    def __init__(self, path: str | Path):
+        z = np.load(path, allow_pickle=False)
+        self.pos = np.asarray(z["pos"], dtype=float)  # (P,)
+        self.B = np.asarray(z["B"], dtype=float)  # (P, N, 3)
+        self.homing_offset = int(z["homing_offset"]) if "homing_offset" in z.files else None
+        self.open_pos = float(self.pos[0])
+        self.path = str(path)
+
+    def delta(self, pos: float) -> np.ndarray:
+        """table(pos) - table(open): the crosstalk expected at this position. (N, 3)"""
+        p = float(np.clip(pos, self.pos[0], self.pos[-1]))
+        i = int(np.searchsorted(self.pos, p))
+        if i <= 0:
+            row = self.B[0]
+        else:
+            w = (p - self.pos[i - 1]) / (self.pos[i] - self.pos[i - 1])
+            row = (1 - w) * self.B[i - 1] + w * self.B[i]
+        return row - self.B[0]
+
+
+class GripperTactile:
+    def __init__(self, config: GripperTactileConfig):
+        self.cfg = config
+        self.n = config.num_mags
+        self._rec_len = self.n * 16 + 2
+        self._fmt = f"<{self.n * 4}f"
+        self.table = CrosstalkTable(config.table_path) if config.table_path else None
+        if self.table is not None and self.table.B.shape[1:] != (self.n, 3):
+            raise ValueError(
+                f"crosstalk table {config.table_path} is for {self.table.B.shape[1]} chips, expected {self.n}"
+            )
+        self._serial = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._latest: np.ndarray | None = None  # (N, 3)
+        self._latest_t = 0.0
+        self.baseline: np.ndarray | None = None  # (N, 3), open & untouched
+        self.records = 0
+        self.bad_records = 0
+        # Frozen-chip guard: a chip that drops out of burst mode repeats its last reading
+        # exactly (seen 2026-12-16). Its corrected output is forced to 0 so it can't fake a
+        # force (subtracting the expected crosstalk from a frozen value looks like a press).
+        self._last_vals: np.ndarray | None = None
+        self._same_since = np.full(self.n, np.inf)
+        self.frozen = np.zeros(self.n, dtype=bool)
+        self.frozen_after_s = 0.5
+        self._smooth: np.ndarray | None = None  # slow average of raw, per chip (steadiness test)
+        self._steady_since = np.full(config.num_mags // PER_FINGER, np.inf)
+
+    # ---------------------------------------------------------------- connection
+    @property
+    def is_connected(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def connect(self, wait_s: float = 2.0) -> None:
+        import serial  # pyserial
+
+        # Start clean, so a reconnect can't pass on old data or keep an old zero.
+        self._latest = self.baseline = self._smooth = self._last_vals = None
+        self._same_since[:] = np.inf
+        self._steady_since[:] = np.inf
+        self.frozen[:] = False
+        try:
+            self._serial = serial.Serial(self.cfg.port, 115200, timeout=0.1)
+        except (serial.SerialException, OSError) as e:
+            raise ConnectionError(
+                f"eFlesh board for {self.cfg.gripper_motor} not available on {self.cfg.port} "
+                f"(unplugged, or in use by another program?): {e}"
+            ) from e
+        self._serial.reset_input_buffer()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._reader, name="eflesh_reader", daemon=True)
+        self._thread.start()
+        t0 = time.time()
+        while self._latest is None and time.time() - t0 < wait_s:
+            time.sleep(0.01)
+        if self._latest is None:
+            self.disconnect()
+            raise ConnectionError(
+                f"no eFlesh records on {self.cfg.port} within {wait_s}s (flashed with the 10X firmware? "
+                "another program using the port?)"
+            )
+        for f in range(self.n // PER_FINGER):  # an undetected fingertip streams exact zeros
+            if not self._latest[f * PER_FINGER : (f + 1) * PER_FINGER].any():
+                self.disconnect()
+                raise ConnectionError(
+                    f"finger {f + 1} on {self.cfg.port} ({self.cfg.gripper_motor}) was not detected by the board. "
+                    "Check its cable, then press RESET once on the QT Py (it only looks for fingertips at start-up)."
+                )
+        self._check_polarity()
+        if self.table is not None:
+            logger.info(
+                f"eFlesh tactile: {self.n} chips on {self.cfg.port}, crosstalk table {self.table.path}"
+            )
+        else:
+            logger.warning(
+                "eFlesh tactile: no crosstalk table - readings are NOT corrected for gripper position"
+            )
+
+    def _check_polarity(self) -> None:
+        """Catch a table that belongs to another gripper: the magnets sit at z = +-3000..3800, far more
+        than any touch or crosstalk changes, so each finger's sign identifies which way they face."""
+        if self.table is None:
+            return
+        for f in range(self.n // PER_FINGER):
+            sl = slice(f * PER_FINGER, (f + 1) * PER_FINGER)
+            now, ref = float(np.median(self._latest[sl, 2])), float(np.median(self.table.B[0][sl, 2]))
+            if abs(ref) > 1000 and abs(now) > 1000 and now * ref < 0:
+                self.disconnect()
+                raise ValueError(
+                    f"finger {f + 1} on {self.cfg.port} has its magnets facing the other way than in "
+                    f"{self.table.path} (z {now:.0f}, table {ref:.0f}): board and table belong to different "
+                    "grippers, or the fingertips were changed and the table must be re-recorded."
+                )
+
+    def disconnect(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self._serial is not None:
+            with contextlib.suppress(Exception):
+                self._serial.close()
+        self._thread = self._serial = None
+
+    def _reader(self) -> None:
+        buf = b""
+        while not self._stop.is_set():
+            try:
+                buf += self._serial.read(max(self._serial.in_waiting, 1))
+            except Exception as e:  # unplugged
+                logger.error(f"eFlesh serial read failed: {e}")
+                return
+            self._parse(buf_holder := [buf])
+            buf = buf_holder[0]
+
+    def _parse(self, holder: list) -> None:
+        """Consume complete records from holder[0]; keep the newest valid one."""
+        buf = holder[0]
+        latest = None
+        while True:
+            end = buf.find(b"\r\n", self._rec_len - 2)
+            if end < 0:
+                break
+            if end == self._rec_len - 2:
+                latest = buf[: self._rec_len - 2]
+                self.records += 1
+            else:
+                self.bad_records += 1  # partial / misaligned record: drop it, resync
+            buf = buf[end + 2 :]
+        if len(buf) > 4 * self._rec_len:
+            buf = buf[-self._rec_len :]
+        holder[0] = buf
+        if latest is not None:
+            v = np.array(struct.unpack(self._fmt, latest), dtype=float).reshape(self.n, 4)[:, 1:]
+            if np.all(np.isfinite(v)) and np.abs(v).max() < 1e5:
+                with self._lock:
+                    self._update_frozen(v)
+                    self._latest, self._latest_t = v, time.time()
+            else:
+                self.bad_records += 1
+
+    # ---------------------------------------------------------------- data
+    def _update_frozen(self, v: np.ndarray) -> None:
+        now = time.time()
+        if self._last_vals is not None:
+            same = np.all(v == self._last_vals, axis=1)
+            self._same_since = np.where(same, np.minimum(self._same_since, now), np.inf)
+            frozen = now - self._same_since > self.frozen_after_s
+            for k in np.flatnonzero(frozen & ~self.frozen):
+                logger.warning(
+                    f"eFlesh chip {k} (finger {k // PER_FINGER + 1}) frozen - output zeroed "
+                    "(reflash/power-cycle the QT Py if it persists)"
+                )
+            for k in np.flatnonzero(~frozen & self.frozen):
+                logger.info(f"eFlesh chip {k} live again")
+            self.frozen = frozen
+        self._last_vals = v
+
+    def raw(self) -> np.ndarray:
+        """Newest raw reading (N, 3) in sensor units."""
+        with self._lock:
+            if self._latest is None:
+                raise ConnectionError("no eFlesh data yet")
+            age = time.time() - self._latest_t
+            if age > self.cfg.stale_timeout_s:
+                raise TimeoutError(f"eFlesh data stale ({age:.2f}s old)")
+            return self._latest.copy()
+
+    def table_pos(self, raw_pos: float, homing_offset: int | None = None) -> float:
+        """Convert a raw Present_Position read now into the table's position frame."""
+        ref_off = self.cfg.table_homing_offset
+        if ref_off is None and self.table is not None:
+            ref_off = self.table.homing_offset
+        if homing_offset is None or ref_off is None:
+            return float(raw_pos)
+        # Present_Position = encoder - Homing_Offset (Feetech), so moving between offsets:
+        return float(raw_pos) + (homing_offset - ref_off)
+
+    def expected_crosstalk(self, pos: float | None) -> np.ndarray:
+        if self.table is None or pos is None:
+            return np.zeros((self.n, 3))
+        return self.table.delta(pos)
+
+    def touch_threshold(self, raw_pos: float | None, homing_offset: int | None = None) -> np.ndarray:
+        """Per-finger touch threshold at this gripper position (raw servo ticks)."""
+        nf = self.n // PER_FINGER
+        if raw_pos is None:
+            # Position unknown: assume the worst case (fully closed) rather than false touches.
+            xt = (
+                np.abs(self.table.B - self.table.B[0]).max(0)
+                if self.table is not None
+                else np.zeros((self.n, 3))
+            )
+        else:
+            xt = self.expected_crosstalk(self.table_pos(raw_pos, homing_offset))
+        removed = np.linalg.norm(xt, axis=1).reshape(nf, PER_FINGER).max(1)
+        return self.cfg.touch_base + self.cfg.touch_xtalk_frac * removed
+
+    def corrected(
+        self, raw_pos: float | None, homing_offset: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """(corrected (N,3), raw (N,3)) for the current gripper position (raw servo ticks).
+        raw_pos None = position unknown: no crosstalk correction, no re-zeroing."""
+        b = self.raw()
+        pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
+        xt = self.expected_crosstalk(pos)
+        if self.baseline is None:
+            # First reading: assume nothing is touching (start with the gripper empty).
+            self.baseline = b - xt
+            if pos is None or pos >= self.cfg.rezero_below:
+                logger.warning(
+                    f"eFlesh {self.cfg.gripper_motor}: zeroed with the gripper not open (position {pos}); if it is "
+                    "holding something, forces are wrong until it has been fully open for a moment"
+                )
+        out = b - self.baseline - xt
+        out[self.frozen] = 0.0
+        now = self._latest_t
+        if self._smooth is None:
+            self._smooth = b.copy()
+        wander = np.linalg.norm(b - self._smooth, axis=1).reshape(-1, PER_FINGER).max(1)
+        self._smooth += 0.1 * (b - self._smooth)
+        still = wander < self.cfg.steady_band
+        self._steady_since = np.where(still, np.minimum(self._steady_since, now), np.inf)
+        steady = now - self._steady_since > self.cfg.steady_s
+        if pos is not None and pos < self.cfg.rezero_below:
+            per_finger = np.linalg.norm(out, axis=1).reshape(-1, PER_FINGER).max(1)
+            for f, m in enumerate(per_finger):
+                if m < self.cfg.touch_deadband or steady[f]:  # untouched, or settled: track zero
+                    sl = slice(f * PER_FINGER, (f + 1) * PER_FINGER)
+                    self.baseline[sl] += self.cfg.rezero_rate * (b[sl] - xt[sl] - self.baseline[sl])
+        return out, b
+
+    def peek_force(self, raw_pos: float | None, homing_offset: int | None = None) -> float:
+        """Largest corrected |change| over both fingers right now, without updating the
+        baseline (for the contact stop). 0 before the first observation."""
+        if self.baseline is None:
+            return 0.0
+        b = self.raw()
+        pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
+        out = b - self.baseline - self.expected_crosstalk(pos)
+        out[self.frozen] = 0.0
+        return float(np.linalg.norm(out, axis=1).max())
+
+    def rezero(self, raw_pos: float | None = None, homing_offset: int | None = None) -> None:
+        b = self.raw()
+        pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
+        self.baseline = b - self.expected_crosstalk(pos)
+
+    def observation(self, raw_pos: float | None, homing_offset: int | None = None) -> dict[str, float]:
+        out, _ = self.corrected(raw_pos, homing_offset)
+        names = tactile_feature_names(self.n, add_force=False)
+        obs = dict(zip(names, (float(v) for v in out.reshape(-1)), strict=True))
+        if self.cfg.add_force:
+            mags = np.linalg.norm(out, axis=1).reshape(-1, PER_FINGER).max(1)
+            thr = self.touch_threshold(raw_pos, homing_offset)
+            for f, m in enumerate(mags):
+                obs[f"tactile_f{f + 1}.force"] = float(m)
+            for f, m in enumerate(mags):  # same order as tactile_feature_names
+                obs[f"tactile_f{f + 1}.touch"] = float(m > thr[f])
+        return obs
+
+
+class _Arm:
+    """One gripper: its sensor, contact stop and last seen position."""
+
+    def __init__(self, name: str, cfg: GripperTactileConfig):
+        self.name, self.cfg = name, cfg
+        self.key = f"{cfg.gripper_motor}.pos"
+        self.prefix = f"{name}_"
+        self.sensor = GripperTactile(cfg)
+        self.reset()
+
+    def reset(self) -> None:
+        self.stop = ContactStop(
+            self.cfg.contact_stop_limit, self.cfg.contact_stop_release, self.cfg.closed_is_high_raw
+        )
+        self.norm_last: float | None = None  # gripper position of the latest observation, LeRobot units
+        self.hold_norm: float | None = None  # position held by the contact stop, LeRobot units
+        self.stopping = False
+        self.failing = False
+
+
+class OB15Tactile:
+    """The fingertip sensors and contact stops of every gripper in use.
+
+    ``calibration`` is passed on each call because the robot replaces its dict when it calibrates.
+    """
+
+    def __init__(self, config: OB15TactileConfig):
+        self._arms = [_Arm(name, cfg) for name, cfg in config.arms().items()]
+        self._features = ob15_tactile_features(config)
+        for what, values in (
+            ("port", [a.cfg.port for a in self._arms]),
+            ("gripper_motor", [a.cfg.gripper_motor for a in self._arms]),
+        ):
+            if len(set(values)) != len(values):
+                raise ValueError(f"tactile.left and tactile.right use the same {what}: {values[0]}")
+
+    def connect(self, calibration: Mapping[str, Any]) -> None:
+        """Open every board, or none: on any failure the ones already open are closed again."""
+        try:
+            for arm in self._arms:
+                arm.reset()
+                self._check_table_fits(arm, calibration)
+                arm.sensor.connect()
+        except BaseException:
+            self.disconnect()
+            raise
+
+    def disconnect(self) -> None:
+        for arm in self._arms:
+            arm.sensor.disconnect()
+
+    @staticmethod
+    def _check_table_fits(arm: _Arm, calibration: Mapping[str, Any]) -> None:
+        """The servo's open end, moved into the table's frame, must be where the table starts."""
+        cal = calibration.get(arm.cfg.gripper_motor)
+        if cal is None or arm.sensor.table is None:
+            return
+        open_raw = cal.range_min if arm.cfg.closed_is_high_raw else cal.range_max
+        open_tab = arm.sensor.table_pos(open_raw, cal.homing_offset)
+        if abs(open_tab - arm.sensor.table.open_pos) > 300:
+            raise ValueError(
+                f"tactile.{arm.name}: {arm.sensor.table.path} does not fit {arm.cfg.gripper_motor} (the gripper opens "
+                f"at {open_tab:.0f} in the table's frame, the table starts at {arm.sensor.table.open_pos:.0f}). "
+                "Is it the other gripper's table, or was the servo re-mounted or calibrated not fully open?"
+            )
+
+    @staticmethod
+    def _raw_position(arm: _Arm, norm_value: float, calibration: Mapping[str, Any]) -> tuple[float, int]:
+        """Undo LeRobot's RANGE_0_100 -> (raw servo ticks, homing offset); the table is keyed on raw ticks."""
+        cal = calibration[arm.cfg.gripper_motor]
+        frac = float(norm_value) / 100.0
+        if cal.drive_mode:
+            frac = 1.0 - frac
+        return cal.range_min + frac * (cal.range_max - cal.range_min), cal.homing_offset
+
+    def observation(self, obs: Mapping[str, Any], calibration: Mapping[str, Any]) -> dict[str, float]:
+        """Tactile values for the robot observation ``obs``. Always every declared key: a sensor that
+        fails mid-session gives zeros and one warning, so the state keeps its size."""
+        out: dict[str, float] = {}
+        for arm in self._arms:
+            raw_pos, homing = None, None
+            arm.norm_last = obs.get(arm.key)
+            try:
+                raw_pos, homing = self._raw_position(arm, obs[arm.key], calibration)
+            except (KeyError, TypeError, ValueError) as e:
+                logger.debug(
+                    f"tactile.{arm.name}: gripper position unavailable ({e!r}); crosstalk not corrected"
+                )
+            try:
+                values = arm.sensor.observation(raw_pos, homing)
+                if arm.failing:
+                    logger.warning(f"tactile.{arm.name}: readings are back")
+                arm.failing = False
+            except Exception as e:
+                if not arm.failing:
+                    logger.error(
+                        f"tactile.{arm.name}: no readings, sending zeros and contact stop is blind: {e}"
+                    )
+                arm.failing = True
+                values = dict.fromkeys(tactile_feature_names(arm.cfg.num_mags, arm.cfg.add_force), 0.0)
+            out.update({arm.prefix + k: v for k, v in values.items()})
+        return {k: out[k] for k in self._features}
+
+    def limit_action(self, action: dict[str, Any], calibration: Mapping[str, Any]) -> dict[str, Any]:
+        """Contact stop: above the force limit a gripper may not close further. Each arm only ever
+        changes its own gripper key; every other key passes through."""
+        for arm in self._arms:
+            if arm.cfg.contact_stop and arm.key in action and arm.norm_last is not None:
+                action = self._limit_arm(arm, action, calibration)
+        return action
+
+    def _limit_arm(self, arm: _Arm, action: dict[str, Any], calibration: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            present_raw, homing = self._raw_position(arm, arm.norm_last, calibration)
+            goal_raw, _ = self._raw_position(arm, action[arm.key], calibration)
+        except (KeyError, TypeError, ValueError) as e:
+            logger.debug(f"tactile.{arm.name}: contact stop skipped: {e!r}")
+            return action
+        try:
+            force = arm.sensor.peek_force(present_raw, homing)
+        except Exception:  # reported by observation()
+            # Blind: keep an existing hold (a force inside the band changes nothing), start no new one.
+            force = arm.stop.limit
+        prev_hold = arm.stop.hold
+        _, stopped = arm.stop.update(goal_raw, present_raw, force)
+        if arm.stop.hold != prev_hold:  # a new hold point is always the present position
+            arm.hold_norm = arm.norm_last
+        if stopped:
+            if not arm.stopping:
+                logger.warning(
+                    f"Contact stop: {arm.name} fingertip force {force:.0f} > {arm.stop.limit:.0f}, "
+                    "gripper held (opening still allowed)"
+                )
+            action = {**action, arm.key: arm.hold_norm}
+        arm.stopping = stopped
+        return action

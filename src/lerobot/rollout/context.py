@@ -138,6 +138,9 @@ def _validate_trained_rtc_rollout_config(policy_config, inference_config: RTCInf
 # height (``gantry.height_mm``). Datasets recorded from the OB15 robots include the lift height in
 # ``observation.state``, so dropping it here would hand a trained policy one value too few.
 _ROLLOUT_STATE_SUFFIXES = (".pos", ".vel", ".height_mm")
+# OB15 fingertip sensing, only declared when the robot enables it: datasets recorded with it have these
+# values in ``observation.state`` too.
+_ROLLOUT_STATE_PREFIXES = ("left_tactile_", "right_tactile_")
 
 
 def _select_state_features(
@@ -147,7 +150,11 @@ def _select_state_features(
     return {
         k: v
         for k, v in all_obs_features.items()
-        if isinstance(v, tuple) or (v is float and (keep_all or k.endswith(_ROLLOUT_STATE_SUFFIXES)))
+        if isinstance(v, tuple)
+        or (
+            v is float
+            and (keep_all or k.endswith(_ROLLOUT_STATE_SUFFIXES) or k.startswith(_ROLLOUT_STATE_PREFIXES))
+        )
     }
 
 

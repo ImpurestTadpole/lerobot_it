@@ -74,7 +74,7 @@ class OB15Arms(OB15):
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
-        return {**arms_state_features(self._state_ft), **self._cameras_ft}
+        return {**arms_state_features(self._state_ft), **self._tactile_ft, **self._cameras_ft}
 
     @cached_property
     def action_features(self) -> dict[str, type]:

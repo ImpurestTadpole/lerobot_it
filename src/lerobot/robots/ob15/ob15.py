@@ -42,6 +42,7 @@ from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnected
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
 from .config_ob15 import OB15Config
+from .gripper_tactile import OB15Tactile, ob15_tactile_features
 from .lift_axis import LiftAxis
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ class OB15(Robot):
             {"xy": 0.6, "theta": 180},  # fast
         ]
         self.speed_index = 0  # Start at slow
+        self.tactile = OB15Tactile(config.tactile) if config.tactile.arms() else None
         norm_mode_body = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
 
         # Motor definitions per logical limb group. IDs are bus-local (each physical bus is
@@ -241,7 +243,12 @@ class OB15(Robot):
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
-        return {**self._state_ft, **self._cameras_ft}
+        return {**self._state_ft, **self._tactile_ft, **self._cameras_ft}
+
+    @property
+    def _tactile_ft(self) -> dict[str, type]:
+        """Fingertip features (observation only); empty unless config.tactile is enabled."""
+        return ob15_tactile_features(self.config.tactile)
 
     @cached_property
     def action_features(self) -> dict[str, type]:
@@ -263,6 +270,17 @@ class OB15(Robot):
         # A velocity-mode motor keeps its last speed command when the program that set it dies (killed,
         # terminal closed, crash), so the lift may still be running from an earlier session: stop it first.
         self._zero_leftover_lift_velocity()
+
+        if self.tactile is not None:
+            # Before anything is configured, homed or torqued, so a missing board changes nothing.
+            try:
+                self.tactile.connect(self.calibration)
+            except BaseException:
+                # Torque stays as it was found: releasing it would drop a lift that is holding the arms.
+                for bus in self._buses.values():
+                    with contextlib.suppress(Exception):
+                        bus.disconnect(False)
+                raise
 
         # Check if calibration file exists and ask user if they want to restore it
         if self.calibration_fpath.is_file():
@@ -343,8 +361,12 @@ class OB15(Robot):
         self._install_lift_failsafe()
         try:
             self.configure()
+            if self.tactile is not None:  # zero the fingertips now, not at the first tick of the control loop
+                OB15.get_observation(self, skip_cameras=True, skip_depth=True)
         except BaseException:
             self._remove_lift_failsafe()
+            if self.tactile is not None:
+                self.tactile.disconnect()
             raise
         self._base_vel_smooth = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
         logger.info(f"{self} connected.")
@@ -933,6 +955,9 @@ class OB15(Robot):
             except Exception as e:
                 logger.debug(f"⚠️  Lift axis observation failed: {e}")
 
+        if self.tactile is not None:
+            obs_dict.update(self.tactile.observation(obs_dict, self.calibration))
+
         proc_dt_ms = (time.perf_counter() - proc_start) * 1e3
         logger.debug(f"Processing: {proc_dt_ms:.1f}ms")
 
@@ -1013,6 +1038,9 @@ class OB15(Robot):
         """
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
+
+        if self.tactile is not None:
+            action = self.tactile.limit_action(action, self.calibration)
 
         left_arm_pos = {k: v for k, v in action.items() if k.startswith("left_arm_") and k.endswith(".pos")}
         right_arm_pos = {k: v for k, v in action.items() if k.startswith("right_arm_") and k.endswith(".pos")}
@@ -1135,6 +1163,9 @@ class OB15(Robot):
         except Exception:
             pass
         self._remove_lift_failsafe()
+
+        if self.tactile is not None:
+            self.tactile.disconnect()
 
         # Shutdown thread pool
         if hasattr(self, '_executor'):
