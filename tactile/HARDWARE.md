@@ -44,4 +44,5 @@ The code still uses the by-id paths by default. To install again on the Jetson:
 
 ## Not known
 
-- Which physical jaw is finger 1 and which is finger 2 on each gripper, as seen from the robot.
+- Which jaw is finger 1. Probably finger 1 = left pad and finger 2 = right pad on both grippers, seen from the arm with
+  the camera on top. This assumes the pads were pressed in the requested order; not confirmed separately.

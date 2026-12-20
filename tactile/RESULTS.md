@@ -4,7 +4,7 @@
 
 See `HARDWARE.md`. The udev rules are installed. No motors were used.
 
-## Gate 1: bench test - press tests still to do
+## Gate 1: bench test - PASS (19 Dec 2026)
 
 Both boards now run the 400 kHz firmware. Hands-off test on the Jetson, 19 Dec 2026 (60 s / 300 s):
 
@@ -15,8 +15,27 @@ Both boards now run the 400 kHz firmware. Hands-off test on the Jetson, 19 Dec 2
 | Bad bytes | 0 | 0 / 0 | 0 / 0 | PASS |
 | Noise within 1 s, worst axis | <= 5 uT | 3.83 / 3.86 uT | 3.66 / 3.68 uT | PASS |
 | Slow shift, worst axis | - | 3.9 / 14.0 uT | 2.9 / 25.8 uT | see below |
-| Light touch | > 10 x noise std | not run | not run | needs Owen |
-| Clipping on a hard press | none | not run | not run | needs Owen |
+| Light touch | > 10 x noise std | 61 x | 67 x | PASS, see note |
+| Clipping on a hard press | none | 3.9 % of full scale | 3.8 % | PASS |
+
+Press test: Owen pressed freely while both boards were recorded (244 s), so this is not a labelled `bench.py log` run and
+there are no separate centre, corner and shear results.
+
+| Pad | Presses | Weakest | Strongest | Strongest, other finger at that moment |
+|---|---|---|---|---|
+| Left finger 1 | 8 | 259 uT | 1288 uT | 12 uT |
+| Left finger 2 | 8 | 237 uT | 1267 uT | 12 uT |
+| Right finger 1 | 9 | 256 uT | 1060 uT | 7 uT |
+| Right finger 2 | 7 | 344 uT | 2244 uT | 16 uT |
+
+Note: the weakest press on each pad was still clear, but a touch as light as holding a paper cup was not tried.
+All 20 chips respond; chip 4 is generally the weakest. No chip needs a lower gain.
+
+![Presses on all four pads](plots/gate1_presses.png)
+
+**Pads recover slowly.** Worst chip after the last release, 1 / 5 / 20 s: left finger 2 (1267 uT press) 63 / 42 / 32 uT,
+right finger 2 (after presses up to 2244 uT) 88 / 68 / 53 uT. That is above the 25 uT touch threshold, so touch can stay on
+after letting go. The robot code corrects this only while the gripper is open.
 
 The right board shifted 25.8 uT in 5 minutes while its finger 1 stayed at 26.5 C, so chip warming does not explain that
 shift. The cause is still unknown.
@@ -112,3 +131,5 @@ Do not record datasets to keep with tactile enabled until this is changed.
 5. The closing limits in the robot calibration (2435 / 2644) differ from the newer ones (2660 / 2850). Settle this before
    Stage 2, since the sweep depends on it.
 6. Stage 5 task (A, B or C) not chosen.
+7. Touch on/off at 25 uT is not reliable: drift and slow pad recovery both exceed it. Choose a new threshold from the
+   Stage 2 grasps. The contact stop (1000) is not affected; 7 of the 32 hand presses exceeded it.
