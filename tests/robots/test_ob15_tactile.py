@@ -603,6 +603,7 @@ def stop_only(rig):
         arm.sensor.peek_force = MagicMock(
             **({"side_effect": TimeoutError()} if force is None else {"return_value": force})
         )
+        arm.sensor.peek_no_touch = lambda raw, homing: force < arm.sensor.touch_threshold(raw, homing).min()
         return tactile.limit_action({arm.key: goal}, CAL)[arm.key]
 
     return step
@@ -617,7 +618,7 @@ def test_replay_left_slip_no_longer_slams_shut(stop_only):
     assert 82.6 <= sent[9] < 83.5
     # The recorded jaws moved on at full speed; the command never asks for that.
     for (pos, _, _), cmd in zip(LEFT_226_245[9:], sent[9:], strict=True):
-        assert cmd <= pos + 1.0
+        assert cmd <= pos + 2.0
 
 
 def test_replay_right_hold_is_kept(stop_only):
@@ -636,22 +637,39 @@ def test_opening_is_never_limited_and_the_trigger_resets_slow_mode(stop_only, ar
     assert stop_only(arm, 50.0, 90.0, 20.0) == 90.0  # opened and no contact: free again
 
 
-def test_slow_mode_stays_until_the_trigger_is_opened(stop_only):
+def test_slow_mode_stays_while_anything_is_felt(stop_only):
     stop_only("left", 50.0, 90.0, 300.0)
-    assert stop_only("left", 50.0, 90.0, 5.0) < 52.0  # contact lost, trigger still pulled
-    assert stop_only("left", 50.0, 47.0, 5.0) == 47.0  # a small wobble passes...
-    assert stop_only("left", 47.0, 90.0, 5.0) < 52.0  # ...but does not reset it
+    for _ in range(20):
+        assert stop_only("left", 50.0, 90.0, 100.0) <= 65.0  # weak contact for 0.8 s, trigger still pulled
+    assert stop_only("left", 50.0, 47.0, 100.0) == 47.0  # a small wobble passes...
+    assert stop_only("left", 47.0, 90.0, 100.0) < 52.0  # ...but does not reset it
     pos = 50.0
     while pos > 40.0:  # released slowly, with the jaws following closely
         pos -= 1.0
-        stop_only("left", pos, pos - 0.5, 5.0)
-    assert stop_only("left", pos, 90.0, 5.0) == 90.0
+        stop_only("left", pos, pos - 0.5, 100.0)
+    assert stop_only("left", pos, 90.0, 100.0) == 90.0
+
+
+def test_slow_mode_ends_after_a_moment_without_touch(stop_only):
+    stop_only("left", 50.0, 90.0, 300.0)
+    sent = [stop_only("left", 50.0, 90.0, 5.0) for _ in range(8)]
+    assert max(sent[:5]) < 55.0 and sent[6:] == [90.0, 90.0]  # 0.2 s at 25.8 Hz
+    assert stop_only("left", 60.0, 90.0, 300.0) < 61.0  # the next contact brakes again
+
+    for lone in (100.0, None):  # one touch or one missing reading restarts the wait
+        for force in (5.0, 5.0, 5.0, 5.0, lone, 5.0, 5.0, 5.0, 5.0):
+            assert stop_only("left", 60.0, 90.0, force) < 70.0
+        for _ in range(6):
+            last = stop_only("left", 60.0, 90.0, 5.0)
+        assert last == 90.0
+        stop_only("left", 60.0, 90.0, 300.0)
 
 
 def test_slow_mode_while_the_sensor_is_lost(stop_only):
     assert stop_only("left", 50.0, 90.0, None) == 90.0  # blind: no new limit
     stop_only("left", 50.0, 90.0, 300.0)
-    assert stop_only("left", 50.0, 90.0, None) < 52.0  # an existing one stays
+    for _ in range(20):  # an existing one stays: no reading is not the same as no touch
+        assert stop_only("left", 50.0, 90.0, None) <= 65.0
     assert stop_only("left", 50.0, 10.0, None) == 10.0
 
 
@@ -668,14 +686,16 @@ def test_slow_close_speed_lead_and_stalled_loop():
     assert SlowClose(150.0, 0.0, 5.0).update(90.0, 50.0, 300.0, None, 1.0) == 90.0  # switched off
 
 
-def simulate(step, gives_way_at=None, seconds=6.0):
+def simulate(step, gives_way_at=None, left_over=0.0, seconds=6.0):
     """Jaws (first-order lag, limited speed) closing on a springy object at 55; trigger fully pulled.
-    Above ``gives_way_at`` the object collapses to 85. Returns positions, forces, frame it gave way."""
+    Above ``gives_way_at`` the object collapses to 85, pressing with ``left_over`` until then. Returns positions, forces, frame it gave way."""
     pos, face, gone, out = 0.0, 55.0, None, []
     for k in range(int(seconds / FRAME_S)):
         force = max(0.0, pos - face) * 55.0
         if gives_way_at and force > gives_way_at and gone is None:
-            face, gone, force = 85.0, k, 0.0
+            face, gone = 85.0, k
+        if gone is not None:
+            force = max(left_over, (pos - face) * 55.0)
         out.append((pos, force))
         cmd = step("left", pos, 100.0, force)
         pos += float(np.clip(0.35 * (cmd - pos), -7.0, 7.0))
@@ -689,10 +709,57 @@ def test_simulated_grip_holds_near_the_limit(stop_only):
 
 
 def test_simulated_object_that_gives_way_is_followed_slowly(stop_only):
-    out, gone = simulate(stop_only, gives_way_at=500.0)
+    out, gone = simulate(stop_only, gives_way_at=500.0, left_over=200.0)
     after = out[gone + 3 :, 0]
     assert np.diff(after).max() / FRAME_S < 20.0  # % per second; it was about 150 in the recording
     assert out[gone:, 1].max() < 750
+
+
+def test_simulated_object_that_is_gone_lets_the_gripper_close(stop_only):
+    out, gone = simulate(stop_only, gives_way_at=500.0)
+    reached = gone + int(np.argmax(out[gone:, 0] > 80.0))
+    assert 0.2 < (reached - gone) * FRAME_S < 0.8  # about 1.5 s before this change, or never at all
+
+
+# 2026-12-20 08:16, left: a light contact, then nothing, trigger still pulled. Frames 130-179.
+LEFT_130_179 = [
+    (21.1, 6), (28.0, 6), (34.4, 9), (41.3, 11), (48.3, 108), (54.6, 192), (61.3, 90), (66.9, 46), (71.2, 58),
+    (73.5, 146), (74.1, 152), (73.1, 124), (71.1, 66), (67.5, 33), (62.5, 18), (58.7, 18), (55.9, 13), (54.7, 12),
+    (54.9, 17), (55.0, 15), (55.0, 9), (55.1, 12), (55.3, 10), (55.8, 10), (56.4, 9), (56.8, 12), (57.3, 11),
+    (57.8, 11), (58.3, 9), (58.9, 8), (59.2, 9), (59.7, 12), (60.2, 13), (60.8, 8), (61.2, 12), (61.8, 9), (62.2, 9),
+    (62.7, 12), (63.2, 10), (63.7, 10), (64.2, 8), (64.8, 9), (65.2, 10), (65.8, 13), (66.2, 13), (66.8, 11),
+    (67.2, 13), (67.7, 15), (68.3, 7), (68.7, 10),
+]  # fmt: skip
+
+
+def test_replay_left_light_contact_does_not_freeze_the_gripper(stop_only):
+    sent = [stop_only("left", pos, 98.0, f) for pos, f in LEFT_130_179]
+    assert sent[:5] == [98.0] * 5
+    assert sent[5] == pytest.approx(54.6)  # frame 135: contact, brake
+    # Jaws moving on by momentum are not pulled back (the command stayed at 48-52 while they reached 74).
+    assert all(cmd >= pos - 0.01 for (pos, _), cmd in zip(LEFT_130_179, sent, strict=True))
+    assert max(sent[5:18]) < 80.0
+    # Nothing felt from frame 143 on: free within 0.3 s. It took until frame 180 and a second pull.
+    assert sent[21:] == [98.0] * len(sent[21:])
+
+
+def test_no_touch_needs_every_chip_and_a_position(make_robot, rig):
+    robot = make_robot("ob15_arms", rig["config"]())
+    see(robot, rig, left=50.0)
+    sensor = robot.tactile._arms[0].sensor
+    raw, homing = OB15Tactile._raw_position(robot.tactile._arms[0], 50.0, CAL)
+    assert sensor.peek_no_touch(raw, homing) is True
+    assert sensor.peek_no_touch(None, homing) is False
+    sensor.frozen[7] = True
+    assert sensor.peek_no_touch(raw, homing) is False
+    sensor.frozen[:] = False
+    see(robot, rig, left=50.0, touch_left=(0.0, 90.0))
+    sensor.zero_verified[:] = False  # 90 is not flagged as touch now, but it is not "nothing" either
+    assert sensor.peek_no_touch(raw, homing) is False
+    rig["left"].dead = True
+    time.sleep(0.2)
+    with pytest.raises(TimeoutError):
+        sensor.peek_no_touch(raw, homing)
 
 
 # --- saved zero ----------------------------------------------------------------------------------------------

@@ -155,6 +155,22 @@ per second, and force never dropped suddenly.
 
 ![Second motor run](plots/slow_close_check_20261220.png)
 
+### Third motor run: the gripper stayed slow after a brief contact (20 Dec 2026)
+
+Throwaway episode `tactile_test_check_20261220_081610`. The left gripper touched something lightly at 55 %, felt nothing
+from frame 143 on, and still crept at 15 % per second until Owen opened the trigger and pulled again. Two faults:
+
+1. Slow closing only ended when the gripper was opened. It now also ends once both pads have been below the touch
+   threshold for 0.2 s (`contact_slow_clear_s`). A missing reading or a frozen chip does not count as "nothing felt".
+2. Braking pulled the jaws back from 74 % to 55 %, off the object. The command now never falls behind the jaws while
+   braking. The contact stop itself is unchanged.
+
+Remaining limit: for several seconds after a hard squeeze the pads can read more than the touch threshold, so slow closing
+can last that long unless the trigger is opened.
+
+Also seen: closing at full speed (about 170 % of the range per second), the right gripper went about 11 % further after the
+stop triggered, and peaked at 1687 with the limit at 600. The servos already use their highest acceleration. Not changed.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with

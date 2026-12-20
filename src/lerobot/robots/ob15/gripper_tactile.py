@@ -105,12 +105,14 @@ class GripperTactileConfig:
     contact_stop_limit: float = 1000.0  # stop closing above this force
     contact_stop_release: float = 800.0  # closing allowed again once the force is below this
     # Slow closing, part of the contact stop: once the force passes contact_slow_force, or after a stop,
-    # the gripper closes at no more than contact_slow_speed (% of its range per second) until it is
-    # opened by contact_slow_reopen %. Without it, an object that slipped or gave way after a stop let the
+    # the gripper closes at no more than contact_slow_speed (% of its range per second) until both pads
+    # have felt nothing (below the touch threshold) for contact_slow_clear_s, or it is opened by
+    # contact_slow_reopen %. Without it, an object that slipped or gave way after a stop let the
     # gripper slam shut (2026-12-20). Opening is never limited. contact_slow_speed = 0 turns it off.
     contact_slow_force: float = 150.0
     contact_slow_speed: float = 15.0
     contact_slow_reopen: float = 5.0
+    contact_slow_clear_s: float = 0.2
     # Raw servo position grows as the PincOpen closes (941 open -> 2419 closed).
     closed_is_high_raw: bool = True
 
@@ -188,42 +190,54 @@ class ContactStop:
 
 
 class SlowClose:
-    """Limits closing speed from first contact until the gripper is opened again. Works on the LeRobot
-    position (0-100); ``sign`` is +1 if a larger value is more closed, else -1."""
+    """Limits closing speed from first contact until contact is lost or the gripper is opened. Works on
+    the LeRobot position (0-100); ``sign`` is +1 if a larger value is more closed, else -1."""
 
     MAX_LEAD = 15.0  # the target never runs further ahead of the jaws, so they can't jump if an object goes
     MAX_DT = 0.1  # a stalled control loop must not add up to one big step
 
-    def __init__(self, force: float, speed: float, reopen: float, sign: int = 1):
-        self.force, self.speed, self.reopen, self.sign = force, speed, reopen, sign
+    def __init__(self, force: float, speed: float, reopen: float, clear_s: float = 0.2, sign: int = 1):
+        self.force, self.speed, self.reopen, self.clear_s, self.sign = force, speed, reopen, clear_s, sign
         self.target: float | None = None  # most closed position allowed now; None = not limiting
-        self._held = False
         self._furthest = 0.0  # most closed position of the jaws while limiting
+        self._clear_since: float | None = None
         self._t = 0.0
 
     def update(
-        self, goal: float, present: float, force: float | None, held: float | None, now: float
+        self,
+        goal: float,
+        present: float,
+        force: float | None,
+        held: float | None,
+        now: float,
+        no_touch: bool = False,
     ) -> float:
-        """Goal to send. ``force`` None = unknown; ``held`` = position held by the contact stop, if any."""
+        """Goal to send. ``force`` None = unknown; ``held`` = position held by the contact stop, if any;
+        ``no_touch`` = both pads are known to feel nothing (never True for a missing reading)."""
         if self.speed <= 0:
             return goal if held is None else held
         g, p = self.sign * goal, self.sign * present
         dt, self._t = min(max(now - self._t, 0.0), self.MAX_DT), now
         contact = force is not None and force > self.force
         self._furthest = p if self.target is None else max(self._furthest, p)
+        if not no_touch or contact or held is not None:
+            self._clear_since = None
+        elif self._clear_since is None:
+            self._clear_since = now
         if held is not None:
-            self.target, self._held = self.sign * held, True
+            self.target = self.sign * held
             return held
-        if self._held:
-            # Resume from the jaws, not from the hold point: momentum may have carried them past it.
-            self.target, self._held = max(self.target, p), False
         if contact and self.target is None:
-            self.target, dt = p, 0.0  # brake: from full speed the jaws overshoot this anyway
+            self.target, dt = p, 0.0  # brake
         elif not contact and g < self._furthest - self.reopen:
             self.target = None  # opened and let go
+        elif self._clear_since is not None and now - self._clear_since >= self.clear_s:
+            self.target = None  # nothing there any more
         if self.target is None:
             return goal
-        self.target = min(self.target + self.speed * dt, p + self.MAX_LEAD, max(g, p))
+        # Never behind the jaws: momentum carries them past the braking point, and pulling them back
+        # took them off a lightly touched object (2026-12-20).
+        self.target = min(max(self.target, p) + self.speed * dt, p + self.MAX_LEAD, max(g, p))
         return self.sign * min(g, self.target)
 
 
@@ -619,16 +633,28 @@ class GripperTactile:
         else:
             logger.info(msg)
 
+    def _peek(self, raw_pos: float | None, homing_offset: int | None) -> np.ndarray:
+        """Corrected |change| per chip right now, without updating the baseline."""
+        b = self.raw()
+        pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
+        out = b - self.baseline - self.expected_crosstalk(pos)
+        out[self.frozen] = 0.0
+        return np.linalg.norm(out, axis=1)
+
     def peek_force(self, raw_pos: float | None, homing_offset: int | None = None) -> float:
         """Largest corrected |change| over both fingers right now, without updating the
         baseline (for the contact stop). 0 before the first observation."""
         if self.baseline is None:
             return 0.0
-        b = self.raw()
-        pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
-        out = b - self.baseline - self.expected_crosstalk(pos)
-        out[self.frozen] = 0.0
-        return float(np.linalg.norm(out, axis=1).max())
+        return float(self._peek(raw_pos, homing_offset).max())
+
+    def peek_no_touch(self, raw_pos: float | None, homing_offset: int | None = None) -> bool:
+        """True only if both pads are known to feel nothing. Uses the normal touch threshold even while
+        the zero is unverified, so a weak real touch then counts as touch. A frozen chip is unknown."""
+        if self.baseline is None or raw_pos is None or self.frozen.any():
+            return False
+        per_finger = self._peek(raw_pos, homing_offset).reshape(-1, PER_FINGER).max(1)
+        return bool((per_finger < self.touch_threshold(raw_pos, homing_offset)).all())
 
     def rezero(self, raw_pos: float | None = None, homing_offset: int | None = None) -> None:
         b = self.raw()
@@ -668,7 +694,10 @@ class _Arm:
         self.norm_last: float | None = None  # gripper position of the latest observation, LeRobot units
         self.hold_norm: float | None = None  # position held by the contact stop, LeRobot units
         self.slow = SlowClose(
-            self.cfg.contact_slow_force, self.cfg.contact_slow_speed, self.cfg.contact_slow_reopen
+            self.cfg.contact_slow_force,
+            self.cfg.contact_slow_speed,
+            self.cfg.contact_slow_reopen,
+            self.cfg.contact_slow_clear_s,
         )
         self.stopping = False
         self.failing = False
@@ -776,9 +805,10 @@ class OB15Tactile:
             return action
         try:
             force = known = arm.sensor.peek_force(present_raw, homing)
+            no_touch = arm.sensor.peek_no_touch(present_raw, homing)
         except Exception:  # reported by observation()
             # Blind: keep an existing hold (a force inside the band changes nothing), start no new one.
-            force, known = arm.stop.limit, None
+            force, known, no_touch = arm.stop.limit, None, False
         prev_hold = arm.stop.hold
         _, stopped = arm.stop.update(goal_raw, present_raw, force)
         if arm.stop.hold != prev_hold:  # a new hold point is always the present position
@@ -793,5 +823,6 @@ class OB15Tactile:
         arm.slow.sign = (
             1 if arm.cfg.closed_is_high_raw != bool(calibration[arm.cfg.gripper_motor].drive_mode) else -1
         )
-        sent = arm.slow.update(goal, arm.norm_last, known, arm.hold_norm if stopped else None, self._clock())
+        held = arm.hold_norm if stopped else None
+        sent = arm.slow.update(goal, arm.norm_last, known, held, self._clock(), no_touch)
         return action if sent == goal else {**action, arm.key: sent}
