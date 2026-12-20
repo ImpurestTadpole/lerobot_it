@@ -222,6 +222,7 @@ class SlowClose:
             return goal if held is None else held
         g, p = self.sign * goal, self.sign * present
         dt, self._t = min(max(now - self._t, 0.0), self.MAX_DT), now
+        open_end = 0.0 if self.sign > 0 else -100.0
         contact = force is not None and force > self.force
         self._furthest = p if self.target is None else max(self._furthest, p)
         if not no_touch or contact or held is not None:
@@ -233,8 +234,8 @@ class SlowClose:
             return held
         if contact and self.target is None:
             self.target, dt = p, 0.0  # brake
-        elif not contact and g < self._furthest - self.reopen:
-            self.target = None  # opened and let go
+        elif not contact and (g < self._furthest - self.reopen or g < open_end + self.reopen):
+            self.target = None  # opened and let go, or the trigger is released with the jaws already open
         elif self._clear_since is not None and now - self._clear_since >= self.clear_s:
             self.target = None  # nothing there any more
         if self.target is None:

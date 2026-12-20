@@ -187,6 +187,28 @@ The model reads low (1055 against 1687 recorded), so use the trend, not the numb
 An empty close: the command takes 0.8 s, the jaws reach 95 % after about 0.9 s and 98 % after about 1.0 s (about 0.70 and
 0.75 s without the cap).
 
+### Fourth motor run, with the speed cap (20 Dec 2026, commit 70a119be7)
+
+Throwaway episode `tactile_test_check_20261220_090245`, 1304 frames at 29.96 Hz, limit 600. The object may differ from before.
+
+- Peak force 691 left and 614 right; 1117 and 1687 without the cap. Better than the 700-1050 estimate.
+- The left grip held for about 35 s: jaws 79.7 to 78.5 %, force about 365/580 falling to 340/555.
+- After that hold the left pads still read about 50/65 some 2.5 s after opening.
+- Right grip 2, finger 1 fell from about 460 to 350 at 24 s while finger 2 stayed the same and an arm moved faster: the
+  object probably shifted in the grip.
+- Right, closed to 99 % at 28-31 s: 115-138 on all chips with pads still recovering. Probably empty, yet touch was on.
+- Still not seen on hardware: slow closing ending by itself after lost contact.
+
+Spikes with a gripper open:
+
+- Frames 1278-1285, both open: left finger 2 and right finger 1 rose and fell together (301 / 357, correlation 0.98).
+  The grippers were very close or touching; the data cannot tell which.
+- Frames 1005-1022, right finger 1 (240-258) while the left held the object: left finger 1 rose by about 100 at the same time and
+  settled lower afterwards, and right finger 1 took about 1 s to recover. That looks like a real touch.
+
+Fault found this way: a spike above 150 with the gripper already open switched slow closing on, and releasing the trigger
+could not clear it. Fixed: a released trigger now clears it.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with

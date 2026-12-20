@@ -664,6 +664,26 @@ def test_slow_mode_stays_while_anything_is_felt(stop_only):
     assert stop_only("left", pos, 90.0, 100.0) == 90.0
 
 
+# 2026-12-20 09:02, left, every second frame from 1270: strongest force with the gripper fully open and the
+# trigger released, as the two grippers passed close to each other or touched.
+OPEN_SPIKE = [85, 81, 102, 118, 225, 301, 203, 123, 116, 99, 92, 86, 90, 89, 84, 80, 75]
+
+
+def test_spike_while_open_does_not_slow_the_next_close(stop_only):
+    for force in OPEN_SPIKE:
+        for _ in range(2):
+            assert stop_only("left", 0.3, 0.0, force) == 0.0
+    assert stop_only("left", 0.3, 90.0, 75.0) == 90.0
+    assert stop_only("left", 10.0, 90.0, 200.0) == pytest.approx(10.0)  # contact while closing still brakes
+
+
+def test_spike_while_open_inverted():
+    slow = SlowClose(150.0, 15.0, 5.0, sign=-1)  # 100 is open
+    slow.update(100.0, 99.7, 300.0, None, 1.0)
+    slow.update(100.0, 99.7, 80.0, None, 1.04)
+    assert slow.update(10.0, 99.7, 80.0, None, 1.08) == 10.0
+
+
 def test_slow_mode_ends_after_a_moment_without_touch(stop_only):
     stop_only("left", 50.0, 90.0, 300.0)
     sent = [stop_only("left", 50.0, 90.0, 5.0) for _ in range(8)]
