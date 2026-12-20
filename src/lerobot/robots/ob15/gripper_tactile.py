@@ -113,6 +113,10 @@ class GripperTactileConfig:
     contact_slow_speed: float = 15.0
     contact_slow_reopen: float = 5.0
     contact_slow_clear_s: float = 0.2
+    # Closing never goes faster than this (% of the range per second; 125 = a full close in 0.8 s), also
+    # without contact and with contact_stop off: at full speed (~170) the jaws went ~11 % past a contact
+    # stop and the force reached 1687 with the limit at 600 (2026-12-20). Opening is not limited. 0 = off.
+    close_speed_max: float = 125.0
     # Raw servo position grows as the PincOpen closes (941 open -> 2419 closed).
     closed_is_high_raw: bool = True
 
@@ -239,6 +243,27 @@ class SlowClose:
         # took them off a lightly touched object (2026-12-20).
         self.target = min(max(self.target, p) + self.speed * dt, p + self.MAX_LEAD, max(g, p))
         return self.sign * min(g, self.target)
+
+
+class CloseSpeedCap:
+    """Limits how fast the closing command may advance. Same position units and ``sign`` as SlowClose."""
+
+    def __init__(self, speed: float, sign: int = 1):
+        self.speed, self.sign = speed, sign
+        self._last: float | None = None  # last command sent
+        self._t = 0.0
+
+    def update(self, goal: float, present: float | None, now: float) -> float:
+        g = self.sign * goal
+        dt, self._t = min(max(now - self._t, 0.0), SlowClose.MAX_DT), now
+        # Start from the last command, or from the jaws if they are further closed (never pull them back).
+        known = [x for x in (self._last, None if present is None else self.sign * present) if x is not None]
+        if self.speed > 0 and known:
+            if self._last is None:
+                dt = 0.0  # first command: no time has passed yet
+            g = min(g, max(known) + self.speed * dt)
+        self._last = g
+        return self.sign * g
 
 
 def board_id(port: str) -> str | None:
@@ -699,6 +724,7 @@ class _Arm:
             self.cfg.contact_slow_reopen,
             self.cfg.contact_slow_clear_s,
         )
+        self.cap = CloseSpeedCap(self.cfg.close_speed_max)
         self.stopping = False
         self.failing = False
 
@@ -789,11 +815,22 @@ class OB15Tactile:
         return {k: out[k] for k in self._features}
 
     def limit_action(self, action: dict[str, Any], calibration: Mapping[str, Any]) -> dict[str, Any]:
-        """Contact stop: above the force limit a gripper may not close further, and from first contact it
-        may only close slowly until it is opened. Opening always passes. Each arm only ever its own gripper key; every other key passes through."""
+        """Limit how the grippers close: never faster than close_speed_max, slowly from first contact, and
+        not at all above the force limit (contact stop). Opening always passes. Each arm only ever changes
+        its own gripper key; every other key passes through."""
         for arm in self._arms:
-            if arm.cfg.contact_stop and arm.key in action and arm.norm_last is not None:
+            if arm.key not in action:
+                continue
+            cal = calibration.get(arm.cfg.gripper_motor)
+            if cal is not None:  # +1: a larger position is more closed
+                arm.slow.sign = arm.cap.sign = 1 if arm.cfg.closed_is_high_raw != bool(cal.drive_mode) else -1
+            goal = action[arm.key]
+            if arm.cfg.contact_stop and arm.norm_last is not None:
                 action = self._limit_arm(arm, action, calibration)
+            # Last, so it can only slow a command down further, never undo the contact stop.
+            sent = arm.cap.update(float(action[arm.key]), arm.norm_last, self._clock())
+            if sent != goal:
+                action = {**action, arm.key: sent}
         return action
 
     def _limit_arm(self, arm: _Arm, action: dict[str, Any], calibration: Mapping[str, Any]) -> dict[str, Any]:
@@ -820,9 +857,6 @@ class OB15Tactile:
             )
         arm.stopping = stopped
         goal = float(action[arm.key])
-        arm.slow.sign = (
-            1 if arm.cfg.closed_is_high_raw != bool(calibration[arm.cfg.gripper_motor].drive_mode) else -1
-        )
         held = arm.hold_norm if stopped else None
         sent = arm.slow.update(goal, arm.norm_last, known, held, self._clock(), no_touch)
         return action if sent == goal else {**action, arm.key: sent}

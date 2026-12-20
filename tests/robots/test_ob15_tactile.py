@@ -39,6 +39,7 @@ from lerobot.robots.config import RobotConfig
 from lerobot.robots.ob15 import OB15, OB15Config
 from lerobot.robots.ob15.config_ob15 import OB15ClientConfig
 from lerobot.robots.ob15.gripper_tactile import (
+    CloseSpeedCap,
     ContactStop,
     LeftGripperTactileConfig,
     OB15Tactile,
@@ -161,6 +162,7 @@ def rig(tmp_path, monkeypatch):
             c = getattr(cfg, arm)
             c.port, c.table_path, c.stale_timeout_s = f"fake-{arm}", tactile[arm], 0.1
             c.baseline_dir = str(tmp_path / "baselines")
+            c.close_speed_max = 0.0  # has its own tests; elsewhere a command arrives at once
         return cfg
 
     boards["config"] = config
@@ -586,18 +588,16 @@ RIGHT_318_340 = [
 FRAME_S = 1 / 25.8  # the loop rate of that run
 
 
-@pytest.fixture
-def stop_only(rig):
-    """(step, tactile): step(arm, position, goal, force) -> command sent, without any sensor thread."""
-    cfg = rig["config"]()
+def make_step(cfg):
+    """step(arm, position, goal, force) -> command sent, without any sensor thread."""
     for c in (cfg.left, cfg.right):
         c.contact_stop_limit, c.contact_stop_release = 600.0, 450.0
     tactile = OB15Tactile(cfg)
     now = [100.0]
     tactile._clock = lambda: now[0]
 
-    def step(name, position, goal, force):
-        now[0] += FRAME_S
+    def step(name, position, goal, force, dt=FRAME_S):
+        now[0] += dt
         arm = next(a for a in tactile._arms if a.name == name)
         arm.norm_last = position
         arm.sensor.peek_force = MagicMock(
@@ -607,6 +607,20 @@ def stop_only(rig):
         return tactile.limit_action({arm.key: goal}, CAL)[arm.key]
 
     return step
+
+
+@pytest.fixture
+def stop_only(rig):
+    """Contact stop and slow closing, without the closing speed cap."""
+    return make_step(rig["config"]())
+
+
+@pytest.fixture
+def capped(rig):
+    """Everything, with the default closing speed cap."""
+    cfg = rig["config"]()
+    cfg.left.close_speed_max = cfg.right.close_speed_max = LeftGripperTactileConfig().close_speed_max
+    return make_step(cfg)
 
 
 def test_replay_left_slip_no_longer_slams_shut(stop_only):
@@ -760,6 +774,94 @@ def test_no_touch_needs_every_chip_and_a_position(make_robot, rig):
     time.sleep(0.2)
     with pytest.raises(TimeoutError):
         sensor.peek_no_touch(raw, homing)
+
+
+# --- closing speed cap ---------------------------------------------------------------------------------------
+
+
+def test_full_close_takes_0_8_s_and_opening_is_instant(capped):
+    assert LeftGripperTactileConfig().close_speed_max == 125.0
+    for arm in ("left", "right"):
+        cmd, ticks = capped(arm, 0.0, 0.0, 5.0), 0
+        while cmd < 100.0:
+            before, cmd = cmd, capped(arm, cmd, 100.0, 5.0)
+            assert cmd - before <= 125.0 * FRAME_S + 1e-6
+            ticks += 1
+        assert ticks * FRAME_S == pytest.approx(0.8, abs=FRAME_S)
+        assert capped(arm, 100.0, 0.0, 5.0) == 0.0
+
+
+def test_cap_never_pulls_the_jaws_back(capped):
+    capped("left", 10.0, 10.0, 5.0)
+    assert capped("left", 40.0, 100.0, 5.0) == pytest.approx(
+        40.0 + 125.0 * FRAME_S
+    )  # jaws ahead of the command
+    assert capped("left", 60.0, 70.0, 5.0) >= 60.0
+
+
+def test_cap_on_the_first_command_and_after_a_stalled_tick(capped):
+    assert capped("left", 30.0, 100.0, 5.0) == 30.0  # nothing to measure time from yet: start at the jaws
+    assert capped("left", 30.0, 100.0, 5.0) == pytest.approx(30.0 + 125.0 * FRAME_S)
+    before = 30.0 + 125.0 * FRAME_S
+    assert capped("left", before, 100.0, 5.0, dt=5.0) == pytest.approx(before + 12.5)  # at most 0.1 s worth
+    assert capped("right", 30.0, 12.0, 5.0) == 12.0  # a first command that opens is not limited
+
+
+def test_cap_follows_slower_commands_exactly(capped):
+    capped("left", 0.0, 0.0, 5.0)
+    for k in range(1, 30):
+        assert capped("left", 2.0 * k - 2.0, 2.0 * k, 5.0) == 2.0 * k
+
+
+def test_cap_works_without_contact_stop_and_can_be_switched_off(rig):
+    cfg = rig["config"]()
+    cfg.left.contact_stop = cfg.right.contact_stop = False
+    cfg.left.close_speed_max = 125.0  # the right one stays at 0 = off
+    step = make_step(cfg)
+    assert step("left", 0.0, 0.0, 5.0) == 0.0
+    assert step("left", 0.0, 100.0, 900.0) == pytest.approx(125.0 * FRAME_S)
+    assert step("right", 0.0, 100.0, 900.0) == 100.0
+
+
+def test_cap_direction_for_an_inverted_gripper():
+    cap = CloseSpeedCap(125.0, sign=-1)  # 0 is closed
+    assert cap.update(0.0, 100.0, 1.0) == 100.0
+    assert cap.update(0.0, 100.0, 1.04) == pytest.approx(95.0)
+    assert cap.update(100.0, 95.0, 1.08) == 100.0
+
+
+def test_cap_is_on_in_the_robot_class(make_robot, rig):
+    cfg = rig["config"]()
+    cfg.left.close_speed_max = 125.0
+    robot = make_robot("ob15_arms", cfg)
+    left, right = close_both(robot)
+    assert left <= 12.5 and right == 90.0
+
+
+# 2026-12-20 08:16, right, full trigger: (position, trigger, strongest force), frames 275-295. The trigger
+# is not in the data once the stop held; it was fully pulled.
+RIGHT_275_295 = [
+    (2.3, 62.3, 10), (4.8, 73.6, 11), (9.2, 81.5, 13), (14.5, 87.1, 8), (20.2, 90.9, 8), (26.6, 93.7, 8), (32.6, 95.6, 9),
+    (39.0, 96.9, 7), (46.2, 97.8, 11), (51.9, 98.5, 11), (58.3, 98.9, 111), (63.6, 99.0, 427), (68.1, 99.0, 847),
+    (71.0, 99.0, 1230), (72.6, 99.0, 1405), (73.6, 99.0, 1525), (74.2, 99.0, 1609), (74.3, 99.0, 1661),
+    (74.3, 99.0, 1681), (74.1, 99.0, 1687), (71.9, 99.0, 1593),
+]  # fmt: skip
+
+
+def test_replay_right_fast_close(stop_only, capped):
+    """The commands for the recorded positions. With the cap the jaws would have been slower, so this
+    shows what is asked of the servo, not the force that would result."""
+    for step in (stop_only, capped):
+        step("right", 0.5, 0.5, 8.0)
+    free = [stop_only("right", *frame) for frame in RIGHT_275_295]
+    cap = [capped("right", *frame) for frame in RIGHT_275_295]
+    assert free[10] == 98.9 and free[11] == 63.6 and free[12:] == [68.1] * 9  # as recorded
+    # Already well below the trigger before contact, so there is less speed to brake from...
+    assert cap[5] < 35.0 and cap[9] < 60.0
+    assert all(c <= f for c, f in zip(cap, free, strict=True))
+    # ...never behind the jaws while closing, and the brake and the stop are untouched.
+    assert all(c >= pos for c, (pos, _, _) in zip(cap[:13], RIGHT_275_295, strict=False))
+    assert cap[11:] == free[11:]
 
 
 # --- saved zero ----------------------------------------------------------------------------------------------

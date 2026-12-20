@@ -171,6 +171,22 @@ can last that long unless the trigger is opened.
 Also seen: closing at full speed (about 170 % of the range per second), the right gripper went about 11 % further after the
 stop triggered, and peaked at 1687 with the limit at 600. The servos already use their highest acceleration. Not changed.
 
+### Closing speed cap (20 Dec 2026)
+
+Closing is limited to 125 % of the range per second, a full close in 0.8 s, with or without contact (`close_speed_max`,
+0 = off). Opening is not limited. Slow closing and the contact stop still apply on top.
+
+Estimates from a servo model fitted to the recordings (1.7 % of range typical error), for the full-trigger close that
+peaked at 1687 with the limit at 600. Not measured on the robot:
+
+| | No cap | 150 %/s | 125 %/s | 100 %/s |
+|---|---|---|---|---|
+| Peak force, model | 1055 | 768 | 649 | 526 |
+
+The model reads low (1055 against 1687 recorded), so use the trend, not the numbers: expect roughly 700-1050 at 125 %/s.
+An empty close: the command takes 0.8 s, the jaws reach 95 % after about 0.9 s and 98 % after about 1.0 s (about 0.70 and
+0.75 s without the cap).
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with
