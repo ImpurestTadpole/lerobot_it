@@ -209,6 +209,14 @@ Spikes with a gripper open:
 Fault found this way: a spike above 150 with the gripper already open switched slow closing on, and releasing the trigger
 could not clear it. Fixed: a released trigger now clears it.
 
+### Slow closing needs both pads (20 Dec 2026)
+
+In all four motor runs, every real grip loaded both pads above 132 on the first frame over 150. The brush that froze the
+left gripper and the three spikes from the grippers passing close loaded one pad (the other at 6-30). Slow closing now
+starts only when the other pad is also above `contact_slow_other_pad` (60; 0 = either pad, as before). The contact stop
+still acts on either pad, and the speed cap is unchanged. A thin or off-centre object that loads only one pad now has
+no slow phase, only the cap and the stop.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with

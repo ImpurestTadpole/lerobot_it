@@ -596,14 +596,15 @@ def make_step(cfg):
     now = [100.0]
     tactile._clock = lambda: now[0]
 
-    def step(name, position, goal, force, dt=FRAME_S):
+    def step(name, position, goal, force, dt=FRAME_S):  # force: both pads, or (finger 1, finger 2)
         now[0] += dt
         arm = next(a for a in tactile._arms if a.name == name)
         arm.norm_last = position
-        arm.sensor.peek_force = MagicMock(
-            **({"side_effect": TimeoutError()} if force is None else {"return_value": force})
+        pads = None if force is None else np.broadcast_to(np.asarray(force, dtype=float), (2,))
+        arm.sensor.peek_fingers = MagicMock(
+            **({"side_effect": TimeoutError()} if force is None else {"return_value": pads})
         )
-        arm.sensor.peek_no_touch = lambda raw, homing: force < arm.sensor.touch_threshold(raw, homing).min()
+        arm.sensor.peek_no_touch = lambda raw, homing: (pads < arm.sensor.touch_threshold(raw, homing)).all()
         return tactile.limit_action({arm.key: goal}, CAL)[arm.key]
 
     return step
@@ -675,6 +676,82 @@ def test_spike_while_open_does_not_slow_the_next_close(stop_only):
             assert stop_only("left", 0.3, 0.0, force) == 0.0
     assert stop_only("left", 0.3, 90.0, 75.0) == 90.0
     assert stop_only("left", 10.0, 90.0, 200.0) == pytest.approx(10.0)  # contact while closing still brakes
+
+
+# Every time a gripper's force first went above 150 in the four motor runs on 2026-12-20:
+# (run, arm, frame, gripper position, closing, pads (finger 1, finger 2) for the first four frames).
+FIRST_CONTACTS = [
+    ("063446", "left", 118, 57, True, [(132, 161), (163, 204), (187, 229), (226, 275)]),
+    ("063446", "left", 229, 56, True, [(189, 160), (435, 336), (673, 545), (749, 667)]),
+    ("063446", "right", 323, 61, True, [(271, 245), (428, 390), (587, 511), (696, 574)]),
+    ("073056", "left", 142, 75, True, [(110, 175), (118, 191), (127, 211), (138, 216)]),
+    ("073056", "right", 339, 59, True, [(150, 136), (196, 179), (228, 208), (224, 207)]),
+    ("081610", "left", 135, 55, True, [(192, 156), (41, 90), (46, 39), (58, 15)]),  # the brush that froze it
+    ("081610", "left", 140, 74, True, [(152, 30), (124, 24), (66, 11), (33, 13)]),
+    ("081610", "left", 211, 77, True, [(150, 207), (395, 546), (542, 809), (644, 934)]),
+    ("081610", "right", 286, 64, True, [(427, 368), (847, 656), (1230, 915), (1405, 1039)]),
+    ("090245", "left", 119, 73, True, [(165, 210), (195, 295), (294, 473), (393, 660)]),
+    ("090245", "left", 1278, 0, False, [(15, 225), (15, 289), (14, 301), (17, 265)]),  # grippers close
+    ("090245", "right", 236, 60, True, [(174, 142), (334, 289), (423, 357), (502, 407)]),
+    ("090245", "right", 438, 60, True, [(183, 168), (305, 297), (418, 400), (487, 461)]),
+    ("090245", "right", 1005, 0, False, [(164, 19), (201, 18), (258, 16), (241, 18)]),
+    ("090245", "right", 1278, 0, False, [(240, 7), (334, 6), (357, 9), (312, 7)]),  # grippers close
+]
+
+
+def _first(event, step):
+    _, arm, _, pos, closing, pads = event
+    step(arm, pos, pos, 10.0)  # just before: no contact
+    return [step(arm, float(pos), 100.0 if closing else 0.0, p) for p in pads]
+
+
+@pytest.mark.parametrize("event", FIRST_CONTACTS, ids=lambda e: f"{e[0]}-{e[1]}-{e[2]}")
+def test_first_contacts(stop_only, event):
+    _, arm, _, pos, closing, pads = event
+    sent = _first(event, stop_only)
+    if not closing:  # open spikes: nothing limited, and the next close is at full speed
+        assert sent == [0.0] * 4
+        assert stop_only(arm, float(pos), 90.0, 10.0) == 90.0
+    elif min(pads[0]) > 60:  # real grips: both pads at once, so it brakes as soon as one passes 150
+        assert sent[0 if max(pads[0]) > 150 else 1] <= pos + 0.01
+    else:  # one-sided while closing: no slow phase
+        assert sent == [100.0] * 4
+
+
+def test_one_pad_still_stops_at_the_limit(stop_only):
+    assert stop_only("left", 60.0, 100.0, (300.0, 10.0)) == 100.0
+    assert stop_only("left", 61.0, 100.0, (650.0, 10.0)) == 61.0  # the 600 stop acts on either pad
+    assert stop_only("left", 61.0, 100.0, (500.0, 10.0)) == 61.0  # held inside the band
+    assert stop_only("left", 61.0, 100.0, (400.0, 10.0)) < 63.0  # released, closing slowly
+
+
+def test_handover_closing_past_the_other_gripper(stop_only):
+    """Closing while the other gripper's magnets load one pad, then gripping the block for real."""
+    pos = 20.0
+    for spike in (90.0, 200.0, 357.0, 450.0, 300.0, 120.0):
+        sent = stop_only("left", pos, 100.0, (10.0, spike))
+        assert sent == 100.0
+        pos += 5.0
+    sent = stop_only("left", pos, 100.0, (180.0, 160.0))  # the block, both pads
+    assert sent <= pos + 0.01
+
+
+def test_the_second_pad_level_is_a_setting(rig):
+    cfg = rig["config"]()
+    cfg.left.contact_slow_other_pad = 0.0  # either pad, as before
+    assert LeftGripperTactileConfig().contact_slow_other_pad == 60.0
+    step = make_step(cfg)
+    step("left", 50.0, 50.0, 10.0)
+    assert step("left", 50.0, 100.0, (200.0, 10.0)) <= 50.01
+    step("right", 50.0, 50.0, 10.0)
+    assert step("right", 50.0, 100.0, (200.0, 10.0)) == 100.0
+
+
+def test_slow_mode_ends_when_the_second_pad_lets_go_only_if_both_feel_nothing(stop_only):
+    stop_only("left", 50.0, 50.0, 10.0)
+    stop_only("left", 50.0, 100.0, (300.0, 200.0))
+    for _ in range(10):  # one pad still pressed: stays slow
+        assert stop_only("left", 50.0, 100.0, (300.0, 10.0)) < 70.0
 
 
 def test_spike_while_open_inverted():

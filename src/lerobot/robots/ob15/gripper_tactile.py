@@ -110,6 +110,9 @@ class GripperTactileConfig:
     # contact_slow_reopen %. Without it, an object that slipped or gave way after a stop let the
     # gripper slam shut (2026-12-20). Opening is never limited. contact_slow_speed = 0 turns it off.
     contact_slow_force: float = 150.0
+    # ...and only once the other pad also feels more than this. Real grips load both pads at once; the
+    # other gripper's magnets passing close, or a brush, load one (2026-12-20). 0 = either pad is enough.
+    contact_slow_other_pad: float = 60.0
     contact_slow_speed: float = 15.0
     contact_slow_reopen: float = 5.0
     contact_slow_clear_s: float = 0.2
@@ -667,12 +670,16 @@ class GripperTactile:
         out[self.frozen] = 0.0
         return np.linalg.norm(out, axis=1)
 
-    def peek_force(self, raw_pos: float | None, homing_offset: int | None = None) -> float:
-        """Largest corrected |change| over both fingers right now, without updating the
-        baseline (for the contact stop). 0 before the first observation."""
+    def peek_fingers(self, raw_pos: float | None, homing_offset: int | None = None) -> np.ndarray:
+        """Largest corrected |change| per finger right now, without updating the baseline.
+        Zeros before the first observation."""
         if self.baseline is None:
-            return 0.0
-        return float(self._peek(raw_pos, homing_offset).max())
+            return np.zeros(self.n // PER_FINGER)
+        return self._peek(raw_pos, homing_offset).reshape(-1, PER_FINGER).max(1)
+
+    def peek_force(self, raw_pos: float | None, homing_offset: int | None = None) -> float:
+        """Largest corrected |change| over both fingers right now (for the contact stop)."""
+        return float(self.peek_fingers(raw_pos, homing_offset).max())
 
     def peek_no_touch(self, raw_pos: float | None, homing_offset: int | None = None) -> bool:
         """True only if both pads are known to feel nothing. Uses the normal touch threshold even while
@@ -842,7 +849,10 @@ class OB15Tactile:
             logger.debug(f"tactile.{arm.name}: contact stop skipped: {e!r}")
             return action
         try:
-            force = known = arm.sensor.peek_force(present_raw, homing)
+            pads = arm.sensor.peek_fingers(present_raw, homing)
+            force = float(pads.max())
+            # Slow closing needs every pad to feel it; the stop acts on the strongest one.
+            known = force if pads.min() > arm.cfg.contact_slow_other_pad else min(force, arm.slow.force)
             no_touch = arm.sensor.peek_no_touch(present_raw, homing)
         except Exception:  # reported by observation()
             # Blind: keep an existing hold (a force inside the band changes nothing), start no new one.
