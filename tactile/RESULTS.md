@@ -141,6 +141,20 @@ Changes, tested without hardware only:
 3. A steady reading is only taken as the new zero near the open end. Before, an object held still in a gripper less than
    about 38 % closed was slowly zeroed away.
 
+### Second motor run, with slow closing (20 Dec 2026, commit 4cdc27fdb)
+
+Throwaway episode, 412 frames, limit 600 / release 450. After contact neither gripper closed faster than 17 % of its range
+per second, and force never dropped suddenly.
+
+- Left: stopped at 601, peak 624 (749 in the first run). The hold then eased from 96.8 % to 90.9 % in about 1.3 s, because it
+  gives way while force is above 600, and stayed there for about 5 s at 575-595. It stops easing as soon as force is
+  under the limit, so it does not let go.
+- Right: reached about 550 with the command at its 15 % lead cap. It did not reach 600, so its stop was not tested here.
+- Left finger 2 and right finger 1 again read up to 37 uT with both grippers open, all five chips together.
+- Not tested yet: starting with a gripper closed or holding something.
+
+![Second motor run](plots/slow_close_check_20261220.png)
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with
