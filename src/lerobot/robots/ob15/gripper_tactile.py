@@ -15,7 +15,8 @@ x/y/z of every chip every 10 servo ticks).
     corrected = reading - baseline_open - (table(pos) - table(open))
 
 baseline_open is each chip's reading at the open end with nothing touching. It is taken
-at the first reading and then re-zeroed automatically whenever the gripper is in the open
+at the first reading, or from the saved zero if the gripper does not start open (see
+tools/tactile/save_baseline.py), and then re-zeroed automatically whenever the gripper is in the open
 region (pos < rezero_below, where crosstalk is ~0) and that finger is not pressed - this
 also removes slow drift and the small offsets seen when a pad shifts in its mount.
 
@@ -32,7 +33,11 @@ No LeRobot imports, so tools outside LeRobot (e.g. the arrow-key viewer) can use
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
+import os
+import re
 import struct
 import threading
 import time
@@ -74,6 +79,15 @@ class GripperTactileConfig:
     # fingers stuck at ~110-140 for hours). steady_band = max per-chip wander allowed.
     steady_s: float = 1.5
     steady_band: float = 15.0
+    # Only within this many ticks of the table's open end: further closed, a steady reading may be
+    # an object being held.
+    fully_open_ticks: int = 200
+    # Saved zero (tools/tactile/save_baseline.py), one file per board: used when the gripper is not
+    # open at connect. Empty = never use one.
+    baseline_dir: str = str(Path.home() / "eFlesh/baselines")
+    # Until a finger has been re-zeroed fully open, its zero can be off by this much (50-124 measured
+    # 2026-12-20), so weaker touches are not reported. Also the level for "redo the setup" warnings.
+    baseline_tolerance: float = 150.0
     add_force: bool = True  # also adds tactile_f<f>.force and tactile_f<f>.touch
     stale_timeout_s: float = 0.5
     # Touch threshold, position-dependent: the crosstalk correction leaves an error that
@@ -90,6 +104,13 @@ class GripperTactileConfig:
     contact_stop: bool = True  # active only when enabled=True
     contact_stop_limit: float = 1000.0  # stop closing above this force
     contact_stop_release: float = 800.0  # closing allowed again once the force is below this
+    # Slow closing, part of the contact stop: once the force passes contact_slow_force, or after a stop,
+    # the gripper closes at no more than contact_slow_speed (% of its range per second) until it is
+    # opened by contact_slow_reopen %. Without it, an object that slipped or gave way after a stop let the
+    # gripper slam shut (2026-12-20). Opening is never limited. contact_slow_speed = 0 turns it off.
+    contact_slow_force: float = 150.0
+    contact_slow_speed: float = 15.0
+    contact_slow_reopen: float = 5.0
     # Raw servo position grows as the PincOpen closes (941 open -> 2419 closed).
     closed_is_high_raw: bool = True
 
@@ -166,6 +187,58 @@ class ContactStop:
         return (self.hold, True) if closing else (goal, False)
 
 
+class SlowClose:
+    """Limits closing speed from first contact until the gripper is opened again. Works on the LeRobot
+    position (0-100); ``sign`` is +1 if a larger value is more closed, else -1."""
+
+    MAX_LEAD = 15.0  # the target never runs further ahead of the jaws, so they can't jump if an object goes
+    MAX_DT = 0.1  # a stalled control loop must not add up to one big step
+
+    def __init__(self, force: float, speed: float, reopen: float, sign: int = 1):
+        self.force, self.speed, self.reopen, self.sign = force, speed, reopen, sign
+        self.target: float | None = None  # most closed position allowed now; None = not limiting
+        self._held = False
+        self._furthest = 0.0  # most closed position of the jaws while limiting
+        self._t = 0.0
+
+    def update(
+        self, goal: float, present: float, force: float | None, held: float | None, now: float
+    ) -> float:
+        """Goal to send. ``force`` None = unknown; ``held`` = position held by the contact stop, if any."""
+        if self.speed <= 0:
+            return goal if held is None else held
+        g, p = self.sign * goal, self.sign * present
+        dt, self._t = min(max(now - self._t, 0.0), self.MAX_DT), now
+        contact = force is not None and force > self.force
+        self._furthest = p if self.target is None else max(self._furthest, p)
+        if held is not None:
+            self.target, self._held = self.sign * held, True
+            return held
+        if self._held:
+            # Resume from the jaws, not from the hold point: momentum may have carried them past it.
+            self.target, self._held = max(self.target, p), False
+        if contact and self.target is None:
+            self.target, dt = p, 0.0  # brake: from full speed the jaws overshoot this anyway
+        elif not contact and g < self._furthest - self.reopen:
+            self.target = None  # opened and let go
+        if self.target is None:
+            return goal
+        self.target = min(self.target + self.speed * dt, p + self.MAX_LEAD, max(g, p))
+        return self.sign * min(g, self.target)
+
+
+def board_id(port: str) -> str | None:
+    """Serial number of the board on ``port``, also when the port is a udev name or /dev/ttyACM*."""
+    names = [port]
+    with contextlib.suppress(OSError):
+        real = os.path.realpath(port)
+        names += [str(q) for q in Path("/dev/serial/by-id").iterdir() if os.path.realpath(q) == real]
+    for name in names:
+        if m := re.search(r"_([0-9A-Za-z]+)-if\d+$", name):
+            return m.group(1)
+    return None
+
+
 def tactile_feature_names(num_mags: int = 10, add_force: bool = True, prefix: str = "") -> list[str]:
     names = []
     for k in range(num_mags):
@@ -197,6 +270,7 @@ class CrosstalkTable:
         self.homing_offset = int(z["homing_offset"]) if "homing_offset" in z.files else None
         self.open_pos = float(self.pos[0])
         self.path = str(path)
+        self.sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
     def delta(self, pos: float) -> np.ndarray:
         """table(pos) - table(open): the crosstalk expected at this position. (N, 3)"""
@@ -239,6 +313,9 @@ class GripperTactile:
         self.frozen_after_s = 0.5
         self._smooth: np.ndarray | None = None  # slow average of raw, per chip (steadiness test)
         self._steady_since = np.full(config.num_mags // PER_FINGER, np.inf)
+        self.saved_baseline: np.ndarray | None = None  # (N, 3), loaded at connect
+        # False from a start that was not open until that finger has been re-zeroed fully open
+        self.zero_verified = np.ones(config.num_mags // PER_FINGER, dtype=bool)
 
     # ---------------------------------------------------------------- connection
     @property
@@ -253,6 +330,8 @@ class GripperTactile:
         self._same_since[:] = np.inf
         self._steady_since[:] = np.inf
         self.frozen[:] = False
+        self.zero_verified[:] = True
+        self.saved_baseline = self._load_baseline()
         try:
             self._serial = serial.Serial(self.cfg.port, 115200, timeout=0.1)
         except (serial.SerialException, OSError) as e:
@@ -288,6 +367,93 @@ class GripperTactile:
         else:
             logger.warning(
                 "eFlesh tactile: no crosstalk table - readings are NOT corrected for gripper position"
+            )
+
+    # ---------------------------------------------------------------- saved zero
+    def baseline_path(self) -> Path | None:
+        board = board_id(self.cfg.port)
+        return Path(self.cfg.baseline_dir) / f"{board}.json" if board and self.cfg.baseline_dir else None
+
+    def _load_baseline(self) -> np.ndarray | None:
+        """The saved zero, or None with the reason logged."""
+        if not self.cfg.baseline_dir:
+            return None
+        path, why = self.baseline_path(), None
+        if path is None:
+            why = f"cannot tell which board is on {self.cfg.port}"
+        elif not path.is_file():
+            why = f"{path} does not exist"
+        else:
+            try:
+                d = json.loads(path.read_text())
+                base = np.asarray(d["baseline"], dtype=float)
+                if base.shape != (self.n, 3) or not np.isfinite(base).all():
+                    why = f"{path} is damaged"
+                elif d["table_sha256"] != (self.table.sha256 if self.table else None):
+                    why = f"{path} was made with another interference table"
+                else:
+                    logger.info(f"eFlesh {self.cfg.gripper_motor}: saved zero from {d['saved_at']} loaded")
+                    return base
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                why = f"{path} is damaged ({e!r})"
+        logger.warning(
+            f"eFlesh {self.cfg.gripper_motor}: no saved zero ({why}). Start with the gripper open and empty, or "
+            "run tools/tactile/save_baseline.py once."
+        )
+        return None
+
+    def save_baseline(self, baseline: np.ndarray) -> Path:
+        """Store the open, untouched reading of this board. The previous file is kept as .prev."""
+        path = self.baseline_path()
+        if path is None:
+            raise ValueError(f"cannot tell which board is on {self.cfg.port}; use its /dev/serial/by-id path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "board": board_id(self.cfg.port),
+            "gripper_motor": self.cfg.gripper_motor,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "table": self.table.path if self.table else None,
+            "table_sha256": self.table.sha256 if self.table else None,
+            "baseline": np.round(np.asarray(baseline, dtype=float), 2).tolist(),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        if path.is_file():
+            os.replace(path, path.with_suffix(".prev"))
+        os.replace(tmp, path)
+        return path
+
+    def _fully_open(self, pos: float | None) -> bool:
+        if pos is None:
+            return False
+        if self.table is None:
+            return pos < self.cfg.rezero_below
+        return pos < self.table.open_pos + self.cfg.fully_open_ticks
+
+    def _first_zero(self, reading: np.ndarray, pos: float | None) -> None:
+        """Set the zero from the first reading (interference already removed) or from the saved one."""
+        name, tol = f"eFlesh {self.cfg.gripper_motor}", self.cfg.baseline_tolerance
+        self.baseline = reading
+        if self.saved_baseline is None or pos is None:
+            if pos is None or pos >= self.cfg.rezero_below:
+                logger.warning(
+                    f"{name}: zeroed with the gripper not open (position {pos}); if it is "
+                    "holding something, forces are wrong until it has been fully open for a moment"
+                )
+            return
+        off = np.linalg.norm(reading - self.saved_baseline, axis=1).max()
+        if self._fully_open(pos) and off <= tol:
+            return  # open and close to the saved zero: the reading now is the more accurate one
+        self.baseline = self.saved_baseline.copy()
+        self.zero_verified[:] = False
+        logger.warning(
+            f"{name}: started at position {pos:.0f} with the saved zero (readings differ from it by up to {off:.0f}). "
+            f"Touches weaker than {tol:.0f} are not reported until the gripper has been fully open for about 3 s."
+        )
+        if off > tol:
+            logger.warning(
+                f"{name}: that is more than {tol:.0f}. Normal if it is holding something; if it is empty, redo the "
+                "setup with tools/tactile/save_baseline.py"
             )
 
     def _check_polarity(self) -> None:
@@ -418,13 +584,7 @@ class GripperTactile:
         pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
         xt = self.expected_crosstalk(pos)
         if self.baseline is None:
-            # First reading: assume nothing is touching (start with the gripper empty).
-            self.baseline = b - xt
-            if pos is None or pos >= self.cfg.rezero_below:
-                logger.warning(
-                    f"eFlesh {self.cfg.gripper_motor}: zeroed with the gripper not open (position {pos}); if it is "
-                    "holding something, forces are wrong until it has been fully open for a moment"
-                )
+            self._first_zero(b - xt, pos)
         out = b - self.baseline - xt
         out[self.frozen] = 0.0
         now = self._latest_t
@@ -437,11 +597,27 @@ class GripperTactile:
         steady = now - self._steady_since > self.cfg.steady_s
         if pos is not None and pos < self.cfg.rezero_below:
             per_finger = np.linalg.norm(out, axis=1).reshape(-1, PER_FINGER).max(1)
+            fully_open = self._fully_open(pos)
             for f, m in enumerate(per_finger):
-                if m < self.cfg.touch_deadband or steady[f]:  # untouched, or settled: track zero
-                    sl = slice(f * PER_FINGER, (f + 1) * PER_FINGER)
+                settled = steady[f] and fully_open
+                sl = slice(f * PER_FINGER, (f + 1) * PER_FINGER)
+                if settled and not self.zero_verified[f]:
+                    self._verify_zero(f, self._smooth[sl] - xt[sl])
+                elif m < self.cfg.touch_deadband or settled:  # untouched, or settled: track zero
                     self.baseline[sl] += self.cfg.rezero_rate * (b[sl] - xt[sl] - self.baseline[sl])
         return out, b
+
+    def _verify_zero(self, f: int, zero: np.ndarray) -> None:
+        """First time fully open and still after a start on the saved zero: take the real one."""
+        sl = slice(f * PER_FINGER, (f + 1) * PER_FINGER)
+        off = np.linalg.norm(zero - self.saved_baseline[sl], axis=1).max()
+        self.baseline[sl] = zero
+        self.zero_verified[f] = True
+        msg = f"eFlesh {self.cfg.gripper_motor} finger {f + 1}: zeroed fully open, {off:.0f} from the saved zero"
+        if off > self.cfg.baseline_tolerance:
+            logger.warning(msg + ". That is a lot: redo the setup with tools/tactile/save_baseline.py")
+        else:
+            logger.info(msg)
 
     def peek_force(self, raw_pos: float | None, homing_offset: int | None = None) -> float:
         """Largest corrected |change| over both fingers right now, without updating the
@@ -458,6 +634,7 @@ class GripperTactile:
         b = self.raw()
         pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
         self.baseline = b - self.expected_crosstalk(pos)
+        self.zero_verified[:] = True
 
     def observation(self, raw_pos: float | None, homing_offset: int | None = None) -> dict[str, float]:
         out, _ = self.corrected(raw_pos, homing_offset)
@@ -466,6 +643,7 @@ class GripperTactile:
         if self.cfg.add_force:
             mags = np.linalg.norm(out, axis=1).reshape(-1, PER_FINGER).max(1)
             thr = self.touch_threshold(raw_pos, homing_offset)
+            thr = np.where(self.zero_verified, thr, np.maximum(thr, self.cfg.baseline_tolerance))
             for f, m in enumerate(mags):
                 obs[f"tactile_f{f + 1}.force"] = float(m)
             for f, m in enumerate(mags):  # same order as tactile_feature_names
@@ -489,6 +667,9 @@ class _Arm:
         )
         self.norm_last: float | None = None  # gripper position of the latest observation, LeRobot units
         self.hold_norm: float | None = None  # position held by the contact stop, LeRobot units
+        self.slow = SlowClose(
+            self.cfg.contact_slow_force, self.cfg.contact_slow_speed, self.cfg.contact_slow_reopen
+        )
         self.stopping = False
         self.failing = False
 
@@ -498,6 +679,8 @@ class OB15Tactile:
 
     ``calibration`` is passed on each call because the robot replaces its dict when it calibrates.
     """
+
+    _clock = staticmethod(time.monotonic)
 
     def __init__(self, config: OB15TactileConfig):
         self._arms = [_Arm(name, cfg) for name, cfg in config.arms().items()]
@@ -577,8 +760,8 @@ class OB15Tactile:
         return {k: out[k] for k in self._features}
 
     def limit_action(self, action: dict[str, Any], calibration: Mapping[str, Any]) -> dict[str, Any]:
-        """Contact stop: above the force limit a gripper may not close further. Each arm only ever
-        changes its own gripper key; every other key passes through."""
+        """Contact stop: above the force limit a gripper may not close further, and from first contact it
+        may only close slowly until it is opened. Opening always passes. Each arm only ever its own gripper key; every other key passes through."""
         for arm in self._arms:
             if arm.cfg.contact_stop and arm.key in action and arm.norm_last is not None:
                 action = self._limit_arm(arm, action, calibration)
@@ -592,20 +775,23 @@ class OB15Tactile:
             logger.debug(f"tactile.{arm.name}: contact stop skipped: {e!r}")
             return action
         try:
-            force = arm.sensor.peek_force(present_raw, homing)
+            force = known = arm.sensor.peek_force(present_raw, homing)
         except Exception:  # reported by observation()
             # Blind: keep an existing hold (a force inside the band changes nothing), start no new one.
-            force = arm.stop.limit
+            force, known = arm.stop.limit, None
         prev_hold = arm.stop.hold
         _, stopped = arm.stop.update(goal_raw, present_raw, force)
         if arm.stop.hold != prev_hold:  # a new hold point is always the present position
             arm.hold_norm = arm.norm_last
-        if stopped:
-            if not arm.stopping:
-                logger.warning(
-                    f"Contact stop: {arm.name} fingertip force {force:.0f} > {arm.stop.limit:.0f}, "
-                    "gripper held (opening still allowed)"
-                )
-            action = {**action, arm.key: arm.hold_norm}
+        if stopped and not arm.stopping:
+            logger.warning(
+                f"Contact stop: {arm.name} fingertip force {force:.0f} > {arm.stop.limit:.0f}, "
+                "gripper held (opening still allowed)"
+            )
         arm.stopping = stopped
-        return action
+        goal = float(action[arm.key])
+        arm.slow.sign = (
+            1 if arm.cfg.closed_is_high_raw != bool(calibration[arm.cfg.gripper_motor].drive_mode) else -1
+        )
+        sent = arm.slow.update(goal, arm.norm_last, known, arm.hold_norm if stopped else None, self._clock())
+        return action if sent == goal else {**action, arm.key: sent}

@@ -20,8 +20,10 @@ The real robot, parser and contact-stop code run against fake motor buses and fa
 stream the firmware's 162-byte records.
 """
 
+import importlib.util
 import json
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import draccus
@@ -39,7 +41,9 @@ from lerobot.robots.ob15.config_ob15 import OB15ClientConfig
 from lerobot.robots.ob15.gripper_tactile import (
     ContactStop,
     LeftGripperTactileConfig,
+    OB15Tactile,
     OB15TactileConfig,
+    SlowClose,
     ob15_tactile_features,
 )
 from lerobot.robots.ob15.ob15_client import OB15Client
@@ -156,6 +160,7 @@ def rig(tmp_path, monkeypatch):
         for arm in ("left", "right"):
             c = getattr(cfg, arm)
             c.port, c.table_path, c.stale_timeout_s = f"fake-{arm}", tactile[arm], 0.1
+            c.baseline_dir = str(tmp_path / "baselines")
         return cfg
 
     boards["config"] = config
@@ -263,9 +268,9 @@ def test_force_only_features(make_robot, rig, kind):
         == list(robot._state_ft if kind == "ob15" else off.observation_features) + tactile
     )
     assert set(returned(robot)) == set(robot.observation_features)
-    obs = see(robot, rig, left=40.0, right=40.0, touch_left=(1200.0, 0.0), touch_right=(0.0, 300.0))
+    obs = see(robot, rig, left=40.0, right=40.0, touch_left=(1200.0, 0.0), touch_right=(0.0, 130.0))
     assert (obs["left_tactile_f1.touch"], obs["left_tactile_f2.touch"]) == (1.0, 0.0)
-    assert obs["right_tactile_f2.force"] == pytest.approx(300, abs=15)
+    assert obs["right_tactile_f2.force"] == pytest.approx(130, abs=15)
     assert close_both(robot) == (40.0, 90.0)
     rig["left"].dead = True
     time.sleep(0.2)
@@ -404,7 +409,12 @@ def test_contact_stop_band_hold_release_and_opening(make_robot, rig):
     see(robot, rig, left=39.0, touch_left=(900.0, 0.0))  # inside the band: the hold point stays
     assert close_both(robot)[0] == 40.0
     assert close_both(robot, 10.0)[0] == 10.0  # opening always passes
+    see(robot, rig, left=39.0, touch_left=(900.0, 0.0))
+    close_both(robot)  # held again
     see(robot, rig, left=39.0, touch_left=(700.0, 0.0))
+    assert 39.0 < close_both(robot)[0] < 43.0  # released, but closing only slowly
+    see(robot, rig, left=39.0, touch_left=(0.0, 0.0))
+    assert close_both(robot, 10.0)[0] == 10.0  # opened and let go: full speed again
     assert close_both(robot)[0] == 90.0
 
 
@@ -530,7 +540,7 @@ def test_configure_failure_closes_the_boards(make_robot, rig):
 
 def test_board_lost_mid_session_gives_zeros_one_error_and_keeps_the_hold(make_robot, rig, caplog):
     robot = make_robot("ob15_arms", rig["config"]())
-    see(robot, rig, left=40.0, right=40.0, touch_left=(1200.0, 0.0), touch_right=(200.0, 0.0))
+    see(robot, rig, left=40.0, right=40.0, touch_left=(1200.0, 0.0), touch_right=(120.0, 0.0))
     assert close_both(robot) == (40.0, 90.0)
     rig["left"].dead = True
     time.sleep(0.2)
@@ -539,7 +549,7 @@ def test_board_lost_mid_session_gives_zeros_one_error_and_keeps_the_hold(make_ro
         obs = see(robot, rig, left=40.0, right=40.0)
     assert set(returned(robot)) == set(robot.observation_features)
     assert all(v == 0.0 for k, v in obs.items() if k.startswith("left_tactile_"))
-    assert obs["right_tactile_f1.force"] == pytest.approx(200, abs=15)
+    assert obs["right_tactile_f1.force"] == pytest.approx(120, abs=15)
     assert caplog.text.count("tactile.left: no readings") == 1
     assert close_both(robot) == (40.0, 90.0)  # still held closed no further, the other arm is free
     assert close_both(robot, 5.0) == (5.0, 5.0)  # opening works blind
@@ -555,3 +565,256 @@ def test_disconnect_closes_the_boards_and_reconnect_rezeroes(make_robot, rig, ki
         arm.sensor.connect()
         assert arm.sensor.baseline is None
     robot.tactile.disconnect()
+
+
+# --- slow closing --------------------------------------------------------------------------------------------
+
+# First motor run, 2026-12-20, limit 600 / release 450: (gripper position, command sent, strongest force)
+# per frame. The sent command shows the trigger only where the stop was not holding.
+LEFT_226_245 = [
+    (35.5, 92.0, 13), (42.5, 94.4, 8), (49.4, 96.0, 39), (55.9, 97.2, 189), (61.8, 98.0, 435), (67.1, 67.1, 673),
+    (70.8, 67.1, 749), (73.9, 67.1, 715), (77.2, 67.1, 581), (82.6, 99.7, 237), (86.4, 99.8, 249), (88.5, 99.8, 276),
+    (90.7, 99.9, 292), (93.2, 99.9, 299), (94.4, 99.9, 315), (95.3, 100.0, 329), (95.9, 99.9, 343), (96.3, 99.9, 348),
+    (96.6, 99.9, 356), (96.8, 100.0, 360),
+]  # fmt: skip
+RIGHT_318_340 = [
+    (32.1, 65.7, 12), (38.5, 69.1, 8), (44.8, 72.6, 12), (51.2, 75.6, 13), (56.8, 77.6, 128), (61.2, 78.8, 271),
+    (64.4, 79.2, 428), (66.4, 79.4, 587), (67.7, 67.7, 696), (68.2, 67.7, 773), (68.2, 67.7, 796), (68.2, 67.7, 800),
+    (67.1, 67.1, 779), (66.0, 66.0, 720), (65.2, 65.2, 674), (64.8, 64.8, 637), (63.9, 64.8, 592), (63.6, 64.8, 557),
+    (63.5, 64.8, 548), (63.5, 64.8, 544), (63.5, 64.8, 540), (63.5, 64.8, 544), (63.5, 64.8, 540),
+]  # fmt: skip
+FRAME_S = 1 / 25.8  # the loop rate of that run
+
+
+@pytest.fixture
+def stop_only(rig):
+    """(step, tactile): step(arm, position, goal, force) -> command sent, without any sensor thread."""
+    cfg = rig["config"]()
+    for c in (cfg.left, cfg.right):
+        c.contact_stop_limit, c.contact_stop_release = 600.0, 450.0
+    tactile = OB15Tactile(cfg)
+    now = [100.0]
+    tactile._clock = lambda: now[0]
+
+    def step(name, position, goal, force):
+        now[0] += FRAME_S
+        arm = next(a for a in tactile._arms if a.name == name)
+        arm.norm_last = position
+        arm.sensor.peek_force = MagicMock(
+            **({"side_effect": TimeoutError()} if force is None else {"return_value": force})
+        )
+        return tactile.limit_action({arm.key: goal}, CAL)[arm.key]
+
+    return step
+
+
+def test_replay_left_slip_no_longer_slams_shut(stop_only):
+    sent = [stop_only("left", pos, 100.0 if pos > 60 else cmd, f) for pos, cmd, f in LEFT_226_245]
+    assert sent[:3] == [92.0, 94.4, 96.0]  # full speed until contact
+    assert sent[3] < 57.0  # 189 at position 55.9: braked two frames before the stop
+    assert sent[5:9] == [67.1] * 4  # the stop itself is unchanged
+    # Frame 235, the object gave way: 99.7 was sent then. Now it creeps on from where the jaws are.
+    assert 82.6 <= sent[9] < 83.5
+    # The recorded jaws moved on at full speed; the command never asks for that.
+    for (pos, _, _), cmd in zip(LEFT_226_245[9:], sent[9:], strict=True):
+        assert cmd <= pos + 1.0
+
+
+def test_replay_right_hold_is_kept(stop_only):
+    sent = [stop_only("right", pos, 100.0 if pos > 60 else cmd, f) for pos, cmd, f in RIGHT_318_340]
+    assert sent[:5] == [65.7, 69.1, 72.6, 75.6, 77.6]
+    assert sent[5] < 62.0
+    assert sent[8:] == [cmd for _, cmd, _ in RIGHT_318_340[8:]]  # held exactly as recorded
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+def test_opening_is_never_limited_and_the_trigger_resets_slow_mode(stop_only, arm):
+    stop_only(arm, 50.0, 90.0, 300.0)
+    for goal in (49.0, 30.0, 0.0):
+        assert stop_only(arm, 50.0, goal, 300.0) == goal  # even while still in contact
+    assert stop_only(arm, 48.0, 0.0, 20.0) == 0.0
+    assert stop_only(arm, 50.0, 90.0, 20.0) == 90.0  # opened and no contact: free again
+
+
+def test_slow_mode_stays_until_the_trigger_is_opened(stop_only):
+    stop_only("left", 50.0, 90.0, 300.0)
+    assert stop_only("left", 50.0, 90.0, 5.0) < 52.0  # contact lost, trigger still pulled
+    assert stop_only("left", 50.0, 47.0, 5.0) == 47.0  # a small wobble passes...
+    assert stop_only("left", 47.0, 90.0, 5.0) < 52.0  # ...but does not reset it
+    pos = 50.0
+    while pos > 40.0:  # released slowly, with the jaws following closely
+        pos -= 1.0
+        stop_only("left", pos, pos - 0.5, 5.0)
+    assert stop_only("left", pos, 90.0, 5.0) == 90.0
+
+
+def test_slow_mode_while_the_sensor_is_lost(stop_only):
+    assert stop_only("left", 50.0, 90.0, None) == 90.0  # blind: no new limit
+    stop_only("left", 50.0, 90.0, 300.0)
+    assert stop_only("left", 50.0, 90.0, None) < 52.0  # an existing one stays
+    assert stop_only("left", 50.0, 10.0, None) == 10.0
+
+
+def test_slow_close_speed_lead_and_stalled_loop():
+    slow = SlowClose(150.0, 15.0, 5.0)
+    slow.update(100.0, 50.0, 300.0, None, 1.0)
+    sent = [slow.update(100.0, 50.0, 300.0, None, 1.0 + 0.04 * k) for k in range(1, 21)]
+    assert sent[-1] - sent[0] == pytest.approx(15.0 * 0.04 * 19, abs=0.1)  # 15 % per second
+    assert slow.update(100.0, 50.0, 300.0, None, 60.0) <= 65.0  # a long pause is no big step, lead is capped
+    inverted = SlowClose(150.0, 15.0, 5.0, sign=-1)
+    inverted.update(0.0, 50.0, 300.0, None, 1.0)
+    assert inverted.update(0.0, 50.0, 300.0, None, 1.04) == pytest.approx(49.4)
+    assert inverted.update(80.0, 50.0, 300.0, None, 1.08) == 80.0
+    assert SlowClose(150.0, 0.0, 5.0).update(90.0, 50.0, 300.0, None, 1.0) == 90.0  # switched off
+
+
+def simulate(step, gives_way_at=None, seconds=6.0):
+    """Jaws (first-order lag, limited speed) closing on a springy object at 55; trigger fully pulled.
+    Above ``gives_way_at`` the object collapses to 85. Returns positions, forces, frame it gave way."""
+    pos, face, gone, out = 0.0, 55.0, None, []
+    for k in range(int(seconds / FRAME_S)):
+        force = max(0.0, pos - face) * 55.0
+        if gives_way_at and force > gives_way_at and gone is None:
+            face, gone, force = 85.0, k, 0.0
+        out.append((pos, force))
+        cmd = step("left", pos, 100.0, force)
+        pos += float(np.clip(0.35 * (cmd - pos), -7.0, 7.0))
+    return np.array(out), gone
+
+
+def test_simulated_grip_holds_near_the_limit(stop_only):
+    out, _ = simulate(stop_only)
+    assert out[:, 1].max() < 900
+    assert out[-50:, 1].min() > 400 and out[-50:, 1].max() < 700
+
+
+def test_simulated_object_that_gives_way_is_followed_slowly(stop_only):
+    out, gone = simulate(stop_only, gives_way_at=500.0)
+    after = out[gone + 3 :, 0]
+    assert np.diff(after).max() / FRAME_S < 20.0  # % per second; it was about 150 in the recording
+    assert out[gone:, 1].max() < 750
+
+
+# --- saved zero ----------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def saved(rig, monkeypatch):
+    """Give the fake boards an identity, and return the setup script."""
+    monkeypatch.setattr("lerobot.robots.ob15.gripper_tactile.board_id", lambda port: port)
+    path = Path(__file__).parents[2] / "tools/tactile/save_baseline.py"
+    spec = importlib.util.spec_from_file_location("save_baseline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return lambda *args, config=None: module.main(
+        ["--yes", "--seconds", "0.3", *args], config or rig["config"]()
+    )
+
+
+def start_at(make_robot, rig, cfg, norm, touch):
+    robot = make_robot("ob15_arms", cfg, connect=False)
+    robot._group_bus["left_arm"].pos[LEFT] = rig["left"].norm = norm
+    rig["left"].touch = list(touch)
+    do_connect(robot)
+    return robot
+
+
+def test_setup_then_closed_start_reads_the_real_force(make_robot, rig, saved, caplog):
+    assert saved() == 0
+    robot = start_at(make_robot, rig, rig["config"](), 60.0, (500.0, 0.0))  # holding something at connect
+    obs = see(robot, rig, left=60.0)
+    assert obs["left_tactile_f1.force"] == pytest.approx(500, abs=15)
+    assert obs["left_tactile_f1.touch"] == 1.0
+    assert "left_arm_gripper: started at position" in caplog.text
+    assert "right_arm_gripper: started at position" not in caplog.text  # that one started open
+
+
+def test_light_touch_is_not_reported_until_zeroed_open(make_robot, rig, saved):
+    saved()
+    cfg = rig["config"]()
+    cfg.left.steady_s = 0.2
+    robot = start_at(make_robot, rig, cfg, 60.0, (100.0, 0.0))  # drift or a light touch: can't tell
+    obs = see(robot, rig, left=60.0)
+    assert obs["left_tactile_f1.force"] == pytest.approx(100, abs=15)  # the value itself is passed on
+    assert obs["left_tactile_f1.touch"] == 0.0
+    for _ in range(60):  # fully open, still: that offset becomes the zero
+        obs = see(robot, rig, left=0.0)
+    assert obs["left_tactile_f1.force"] < 15
+    obs = see(robot, rig, left=60.0, touch_left=(200.0, 0.0))  # light touches count again
+    assert obs["left_tactile_f1.force"] == pytest.approx(100, abs=15)
+    assert obs["left_tactile_f1.touch"] == 1.0
+
+
+def test_open_start_uses_the_fresh_reading(make_robot, rig, saved, caplog):
+    saved()
+    robot = start_at(make_robot, rig, rig["config"](), 0.0, (100.0, 0.0))  # drifted since the setup
+    assert see(robot, rig)["left_tactile_f1.force"] < 15
+    assert "started at position" not in caplog.text
+
+
+def test_far_from_the_saved_zero_asks_for_a_new_setup(make_robot, rig, saved, caplog):
+    saved()
+    cfg = rig["config"]()
+    cfg.left.steady_s = 0.2
+    robot = start_at(make_robot, rig, cfg, 0.0, (400.0, 0.0))
+    assert "redo the setup" in caplog.text
+    caplog.clear()
+    for _ in range(12):
+        obs = see(robot, rig, left=0.0)
+    assert "That is a lot: redo the setup" in caplog.text
+    assert obs["left_tactile_f1.force"] < 15
+
+
+def test_no_saved_zero_behaves_as_before_and_says_so(make_robot, rig, saved, caplog):
+    robot = start_at(make_robot, rig, rig["config"](), 60.0, (500.0, 0.0))
+    assert see(robot, rig, left=60.0)["left_tactile_f1.force"] < 15
+    assert "no saved zero" in caplog.text and "save_baseline.py" in caplog.text
+    assert "zeroed with the gripper not open" in caplog.text
+
+
+@pytest.mark.parametrize("damage", ["table", "json", "shape"])
+def test_unusable_saved_zero_is_ignored_with_the_reason(make_robot, rig, saved, caplog, tmp_path, damage):
+    saved()
+    path = tmp_path / "baselines" / "fake-left.json"
+    data = json.loads(path.read_text())
+    if damage == "table":
+        data["table_sha256"] = "0" * 64
+    elif damage == "shape":
+        data["baseline"] = data["baseline"][:5]
+    path.write_text("{" if damage == "json" else json.dumps(data))
+    robot = start_at(make_robot, rig, rig["config"](), 60.0, (500.0, 0.0))
+    assert see(robot, rig, left=60.0)["left_tactile_f1.force"] < 15  # as without a file
+    assert ("another interference table" if damage == "table" else "is damaged") in caplog.text
+
+
+def test_held_object_is_not_zeroed_away_while_half_open(make_robot, rig, saved):
+    saved()
+    cfg = rig["config"]()
+    cfg.left.steady_s = 0.1
+    robot = start_at(make_robot, rig, cfg, 25.0, (400.0, 0.0))  # a wide object, inside the re-zero region
+    for _ in range(12):
+        obs = see(robot, rig, left=25.0)
+    assert obs["left_tactile_f1.force"] == pytest.approx(400, abs=15)
+
+
+def test_setup_refuses_bad_conditions_and_saves_nothing(rig, saved, tmp_path, capsys):
+    folder = tmp_path / "baselines"
+    rig["left"].norm = 100.0
+    assert saved() == 1
+    assert "not fully open" in capsys.readouterr().out
+    rig["left"].norm, rig["right"].missing = 0.0, True
+    assert saved() == 1
+    assert "not available" in capsys.readouterr().out
+    assert not folder.exists()
+    assert rig["left"].open_ports == rig["right"].open_ports == 0
+    assert saved("--side", "left") == 0
+    assert saved("--side", "left") == 0
+    assert sorted(p.name for p in folder.iterdir()) == ["fake-left.json", "fake-left.prev"]
+
+
+def test_board_id_from_the_port_name():
+    from lerobot.robots.ob15.gripper_tactile import board_id
+
+    assert board_id(OB15TactileConfig().left.port) == "DF63B83123410F2B"
+    assert board_id(OB15TactileConfig().right.port) == "DF63B831239D442D"
+    assert board_id("/dev/does-not-exist") is None

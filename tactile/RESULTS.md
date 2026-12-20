@@ -118,6 +118,29 @@ Integration for both grippers is on this branch and installed on the Jetson, dis
 
 Do not record datasets to keep with tactile enabled until this is changed.
 
+## First motor run and the changes it led to (20 Dec 2026)
+
+A throwaway test episode (about 14 s, contact stop 600 / release 450), recorded outside the plan's stages.
+
+- Right: stopped at 712, peak 800, then held at 63.5 % with a steady force of about 540 for under 1 s.
+- Left: stopped at 673, peak 749, then the object gave way: force fell while the jaws were still closing, the stop let
+  go, and the gripper closed to 97 % at full speed.
+- Small forces (up to 46 uT) showed on the left gripper's finger 2 and the right gripper's finger 1 while both were open
+  and the right arm was still. All five chips shifted together, only on those two pads, while the left arm moved. This
+  fits the two grippers' magnets sensing each other when they are close. It is enough to set the touch flag.
+
+Changes, tested without hardware only:
+
+1. **Slow closing.** Above a force of 150, or after a stop, closing is limited to 15 % of the range per second until the
+   gripper is opened by 5 %. Opening is never limited. The recorded command (with the slow limit included) is what is
+   stored as the action. Settings: `contact_slow_force`, `contact_slow_speed` (0 = off), `contact_slow_reopen`.
+2. **Saved zero.** `python tools/tactile/save_baseline.py`, both grippers fully open and empty, stores the resting
+   readings in `~/eFlesh/baselines/<board serial>.json`. A start that is not fully open then uses it. Until the gripper
+   has been fully open for about 3 s, touches weaker than 150 are not reported; the force values still are, and can be
+   off by 50-124 (measured). Redo it after changing a fingertip or a table.
+3. A steady reading is only taken as the new zero near the open end. Before, an object held still in a gripper less than
+   about 38 % closed was slowly zeroed away.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with
