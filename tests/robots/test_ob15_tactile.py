@@ -20,8 +20,10 @@ The real robot, parser and contact-stop code run against fake motor buses and fa
 stream the firmware's 162-byte records.
 """
 
+import importlib
 import importlib.util
 import json
+import sys
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -46,6 +48,8 @@ from lerobot.robots.ob15.gripper_tactile import (
     OB15TactileConfig,
     SlowClose,
     ob15_tactile_features,
+    raw_feature_names,
+    raw_sync_names,
 )
 from lerobot.robots.ob15.ob15_client import OB15Client
 from lerobot.robots.ob15_arms import OB15Arms, OB15ArmsClient, OB15ArmsClientConfig, OB15ArmsConfig
@@ -218,8 +222,9 @@ KINDS = ("ob15", "ob15_arms")
 
 
 def returned(robot):
-    """Keys of an observation, minus gantry.vel, which the lift adds without declaring it."""
-    return [k for k in robot.get_observation() if k != "gantry.vel"]
+    """Keys of an observation, minus gantry.vel, which the lift adds without declaring it, and the raw
+    fingertip readings, which go into their own dataset columns (see extra_dataset_features)."""
+    return [k for k in robot.get_observation() if k != "gantry.vel" and "_raw" not in k]
 
 
 # --- disabled ----------------------------------------------------------------------------------
@@ -1084,3 +1089,160 @@ def test_board_id_from_the_port_name():
     assert board_id(OB15TactileConfig().left.port) == "DF63B83123410F2B"
     assert board_id(OB15TactileConfig().right.port) == "DF63B831239D442D"
     assert board_id("/dev/does-not-exist") is None
+
+
+# --- raw readings ---------------------------------------------------------------------------------------------
+RAW_KEYS = {
+    "observation.tactile.left": 40, "observation.tactile.left_sync": 4,
+    "observation.tactile.right": 40, "observation.tactile.right_sync": 4,
+}  # fmt: skip
+
+
+def _sent(board, count):
+    """The record a fake board sent as number ``count``, as float32 (t, x, y, z) per chip."""
+    return np.frombuffer(board.record(count)[:-2], dtype="<f4").astype(float)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_raw_readings_are_exactly_what_the_board_sent(make_robot, rig, kind):
+    robot = make_robot(kind, rig["config"]())
+    obs = see(robot, rig, left=30.0, right=60.0, touch_left=(400.0, 0.0))
+    for arm, pos in (("left", 30.0), ("right", 60.0)):
+        valid, age_ms, count, ticks = (obs[k] for k in raw_sync_names(f"{arm}_"))
+        assert valid == 1.0 and 0.0 <= age_ms < 100.0 and count >= 1
+        raw = np.array([obs[k] for k in raw_feature_names(10, f"{arm}_")])
+        assert np.array_equal(raw, _sent(rig[arm], int(count)))  # no zero, no table, no rounding
+        cal = CAL[f"{arm}_arm_gripper"]
+        assert ticks == pytest.approx(cal.range_min + pos / 100 * (cal.range_max - cal.range_min))
+    # the record the corrected values were computed from: chip 0 z of the left = magnet + crosstalk + touch
+    assert obs["left_raw_f1c0.z"] - obs["left_tactile_f1c0.z"] == pytest.approx(
+        robot.tactile._arms[0].sensor.baseline[0, 2]
+        + robot.tactile._arms[0].sensor.expected_crosstalk(
+            robot.tactile._arms[0].sensor.table_pos(obs["left_raw.gripper_ticks"], CAL[LEFT].homing_offset)
+        )[0, 2]
+    )
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_raw_readings_leave_the_state_and_action_unchanged(make_robot, rig, kind):
+    with_raw = make_robot(kind, rig["config"]())
+    without = make_robot(kind, rig["config"](record_raw=False))
+    off = make_robot(kind, OB15TactileConfig(), connect=False)
+    assert with_raw.observation_features == without.observation_features
+    assert with_raw.action_features == without.action_features == off.action_features
+    assert {k: v["shape"][0] for k, v in with_raw.extra_dataset_features().items()} == RAW_KEYS
+    assert without.extra_dataset_features() == off.extra_dataset_features() == {}
+    assert not any("_raw" in k for k in without.get_observation())
+    assert sum("_raw" in k for k in with_raw.get_observation()) == sum(RAW_KEYS.values())
+
+
+def test_raw_metadata_has_what_reprocessing_needs(make_robot, rig, monkeypatch):
+    monkeypatch.setattr("lerobot.robots.ob15.gripper_tactile.board_id", lambda port: f"SERIAL-{port}")
+    robot = make_robot("ob15_arms", rig["config"]())
+    sensor = robot.tactile._arms[1].sensor
+    see(robot, rig, left=0.0, right=0.0)
+    sensor.save_baseline(np.full((10, 3), 7.0))
+    info = robot.extra_dataset_features()["observation.tactile.right"]["info"]
+    assert info["gripper_calibration"] == {
+        "homing_offset": -1307,
+        "drive_mode": 0,
+        "range_min": 1011,
+        "range_max": 2644,
+    }
+    assert info["crosstalk_table"]["sha256"] == sensor.table.sha256
+    assert info["crosstalk_table"]["table_homing_offset"] == -1307
+    assert (
+        info["saved_zero"]["baseline"] == [[7.0] * 3] * 10
+        and info["saved_zero"]["table_sha256"] == sensor.table.sha256
+    )
+    assert (
+        info["gripper_motor"] == RIGHT
+        and info["port"] == "fake-right"
+        and info["board_serial"] == "SERIAL-fake-right"
+    )
+    assert json.loads(json.dumps(info)) == info  # goes into meta/info.json as it is
+
+
+def test_lost_board_gives_zero_raw_readings_marked_invalid(make_robot, rig):
+    robot = make_robot("ob15_arms", rig["config"]())
+    see(robot, rig, left=0.0)
+    rig["left"].silent = True
+    time.sleep(0.15)  # past stale_timeout_s
+    obs = robot.get_observation()
+    assert obs["left_raw.valid"] == 0.0 and obs["left_raw.age_ms"] > 100.0
+    assert all(obs[k] == 0.0 for k in raw_feature_names(10, "left_"))
+    assert obs["right_raw.valid"] == 1.0
+
+
+@pytest.mark.dataset
+def test_record_stores_raw_readings_that_read_back(rig, tmp_path, monkeypatch, caplog):
+    """LeRobot's own record(), with fake buses, cameras, boards and teleop; then LeRobotDataset reads it."""
+    from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+    from lerobot.configs.dataset import DatasetRecordConfig
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.scripts.lerobot_record import RecordConfig, record
+    from lerobot.utils.feature_utils import dataset_to_policy_features
+
+    # The module pytest already loaded, if it collected that file too: importing it again under another
+    # name would register its teleop config twice.
+    bus = sys.modules.get("test_ob15_arms_bus") or importlib.import_module("tests.robots.test_ob15_arms_bus")
+
+    monkeypatch.setattr("lerobot.robots.ob15_arms.ob15_arms.HOLD_POLL_S", 0.0)
+    real_init = OB15Arms.__init__
+
+    def init(self, config):
+        real_init(self, config)
+        self.calibration = {**self.calibration, **CAL}
+        self.lift_axis._homed = True
+        self.lift_axis._z0_deg = 100.0 / self.lift_axis._mm_per_deg
+
+    cfg = RecordConfig(
+        robot=OB15ArmsConfig(
+            cameras={"cam0": OpenCVCameraConfig(index_or_path=0, fps=30, width=64, height=48)},
+            calibration_dir=tmp_path / "cal", head_pan=0.0, head_tilt=-35.0, lift_height_mm=220.0,
+            camera_read_mode="latest", tactile=rig["config"](),
+        ),
+        teleop=bus._VRLikeTeleopConfig(),
+        dataset=DatasetRecordConfig(
+            repo_id="local/raw", single_task="t", root=tmp_path / "ds", fps=30, episode_time_s=2, reset_time_s=0,
+            num_episodes=1, push_to_hub=False, video=False, no_stamp=True, num_image_writer_threads_per_camera=1,
+        ),
+        play_sounds=False,
+    )  # fmt: skip
+    rig["left"].touch = [300.0, 250.0]
+    with (
+        patch(bus._FB, side_effect=lambda **kw: bus.FakeBus(**kw)),
+        patch.object(OB15Arms, "__init__", init),
+        patch.object(OB15, "calibrate", lambda self: None),
+        patch(
+            "lerobot.robots.ob15.ob15.make_cameras_from_configs", lambda c: {k: bus.FakeCamera() for k in c}
+        ),
+        patch("lerobot.scripts.lerobot_record.make_teleoperator_from_config", bus._VRLikeTeleop),
+        patch("lerobot.scripts.lerobot_record.init_logging", lambda: None),
+    ):
+        record(cfg)
+
+    ds = LeRobotDataset("local/raw", root=tmp_path / "ds")
+    assert ds.num_frames >= 50
+    assert ds.features["observation.state"]["shape"] == (83,) and ds.features["action"]["shape"] == (12,)
+    assert {k: ds.features[k]["shape"][0] for k in RAW_KEYS} == RAW_KEYS
+    meta = json.loads((tmp_path / "ds" / "meta" / "info.json").read_text())["features"]
+    assert meta["observation.tactile.left"]["info"]["gripper_calibration"]["homing_offset"] == 477
+    frame = ds[ds.num_frames // 2]
+    names = ds.features["observation.tactile.left"]["names"]
+    sync = dict(
+        zip(
+            ds.features["observation.tactile.left_sync"]["names"],
+            frame["observation.tactile.left_sync"].tolist(),
+            strict=True,
+        )
+    )
+    assert sync["left_raw.valid"] == 1.0 and 0 <= sync["left_raw.age_ms"] < 100
+    raw = frame["observation.tactile.left"].numpy().astype(float)
+    assert np.array_equal(raw, _sent(rig["left"], int(sync["left_raw.count"])))  # float32 round trip is exact
+    assert raw[names.index("left_raw_f1c0.z")] == pytest.approx(MAGNET_Z["left"][0] + 300.0, abs=2)
+    counts = [ds[i]["observation.tactile.left_sync"][2].item() for i in range(ds.num_frames)]
+    assert all(b > a for a, b in zip(counts, counts[1:], strict=False))  # one newer record per frame
+    # Policies see them as extra state inputs; observation.state is still the one they are built on.
+    pf = dataset_to_policy_features(ds.features)
+    assert pf["observation.state"].shape == (83,) and pf["observation.tactile.left"].shape == (40,)

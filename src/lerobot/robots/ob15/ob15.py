@@ -254,6 +254,10 @@ class OB15(Robot):
     def action_features(self) -> dict[str, type]:
         return self._state_ft
 
+    def extra_dataset_features(self) -> dict[str, dict]:
+        """Dataset columns outside observation.state: the fingertips' raw readings, if recorded."""
+        return self.tactile.dataset_features(self.calibration) if self.tactile is not None else {}
+
     @property
     def is_connected(self) -> bool:
         # Robot is connected if all physical buses are connected (one per unique port).

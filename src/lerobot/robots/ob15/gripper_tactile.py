@@ -24,6 +24,16 @@ Output per gripper: 30 floats "tactile_f<finger>c<chip>.<x|y|z>" (finger 1 = chi
 the STEMMA QT socket, finger 2 = chips 5-9 on the SDA/SCL pads), plus "tactile_f<f>.force"
 (largest corrected |change| over that finger's chips) and "tactile_f<f>.touch" if enabled.
 
+Raw readings (``OB15TactileConfig.record_raw``): every board's newest record at the moment the robot is
+observed, exactly as sent (t = chip temperature in deg C, x/y/z in uT; no zero, no table, no smoothing), go
+into the dataset under their own keys, outside observation.state:
+    observation.tactile.<arm>       40 values "<arm>_raw_f<f>c<c>.<t|x|y|z>"
+    observation.tactile.<arm>_sync  4 values: valid (0 = no reading, values are zeros), age_ms (record age
+                                    at observe time), count (records since connect), gripper_ticks (the
+                                    raw servo position the table was looked up at; -1 = unknown)
+It is the same record the corrected values of that frame were computed from. Board, table and saved zero
+are in the dataset's meta/info.json, under features[...]["info"].
+
 ``OB15Tactile`` runs one ``GripperTactile`` + ``ContactStop`` per arm for the robot classes; its
 keys carry the arm name: "left_tactile_f1c0.x", "right_tactile_f2.force", ...
 
@@ -52,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 PER_FINGER = 5
 AXES = ("x", "y", "z")
+RAW_FIELDS = ("t", "x", "y", "z")  # one board record per chip, in the order sent
+SYNC_FIELDS = ("valid", "age_ms", "count", "gripper_ticks")
 
 
 @dataclass
@@ -154,6 +166,9 @@ class OB15TactileConfig:
     #   "all"   - 34 values: x/y/z of all 10 chips, plus force and touch of both fingers
     #   "force" - 4 values: force and touch of both fingers (fits policies with a small state)
     features: str = "all"
+    # Also store each board's raw readings in the dataset, under observation.tactile.<arm> and
+    # observation.tactile.<arm>_sync (see the module docstring). observation.state is not changed.
+    record_raw: bool = True
     left: LeftGripperTactileConfig = field(default_factory=LeftGripperTactileConfig)
     right: RightGripperTactileConfig = field(default_factory=RightGripperTactileConfig)
 
@@ -293,6 +308,18 @@ def tactile_feature_names(num_mags: int = 10, add_force: bool = True, prefix: st
     return [prefix + n for n in names]
 
 
+def raw_feature_names(num_mags: int = 10, prefix: str = "") -> list[str]:
+    return [
+        f"{prefix}raw_f{k // PER_FINGER + 1}c{k % PER_FINGER}.{a}"
+        for k in range(num_mags)
+        for a in RAW_FIELDS
+    ]
+
+
+def raw_sync_names(prefix: str = "") -> list[str]:
+    return [f"{prefix}raw.{a}" for a in SYNC_FIELDS]
+
+
 def ob15_tactile_features(config: OB15TactileConfig) -> dict[str, type]:
     """Observation features of every gripper in use. The robot and the client both use this."""
     names: list[str] = []
@@ -343,7 +370,10 @@ class GripperTactile:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._latest: np.ndarray | None = None  # (N, 3)
+        self._latest_full: np.ndarray | None = None  # (N, 4): t, x, y, z as sent
         self._latest_t = 0.0
+        self.samples = 0  # records accepted since connect
+        self.last_snapshot: tuple[np.ndarray, float, int] | None = None  # the record of the last observation
         self.baseline: np.ndarray | None = None  # (N, 3), open & untouched
         self.records = 0
         self.bad_records = 0
@@ -369,7 +399,8 @@ class GripperTactile:
         import serial  # pyserial
 
         # Start clean, so a reconnect can't pass on old data or keep an old zero.
-        self._latest = self.baseline = self._smooth = self._last_vals = None
+        self._latest = self._latest_full = self.baseline = self._smooth = self._last_vals = None
+        self.last_snapshot, self.samples = None, 0
         self._same_since[:] = np.inf
         self._steady_since[:] = np.inf
         self.frozen[:] = False
@@ -553,11 +584,13 @@ class GripperTactile:
             buf = buf[-self._rec_len :]
         holder[0] = buf
         if latest is not None:
-            v = np.array(struct.unpack(self._fmt, latest), dtype=float).reshape(self.n, 4)[:, 1:]
+            full = np.array(struct.unpack(self._fmt, latest), dtype=float).reshape(self.n, 4)
+            v = full[:, 1:]
             if np.all(np.isfinite(v)) and np.abs(v).max() < 1e5:
                 with self._lock:
                     self._update_frozen(v)
-                    self._latest, self._latest_t = v, time.time()
+                    self._latest, self._latest_full, self._latest_t = v, full, time.time()
+                    self.samples += 1
             else:
                 self.bad_records += 1
 
@@ -580,13 +613,17 @@ class GripperTactile:
 
     def raw(self) -> np.ndarray:
         """Newest raw reading (N, 3) in sensor units."""
+        return self.snapshot()[0][:, 1:].copy()
+
+    def snapshot(self) -> tuple[np.ndarray, float, int]:
+        """Newest record as sent (N, 4: t, x, y, z), when it arrived (time.time()) and its number."""
         with self._lock:
-            if self._latest is None:
+            if self._latest_full is None:
                 raise ConnectionError("no eFlesh data yet")
             age = time.time() - self._latest_t
             if age > self.cfg.stale_timeout_s:
                 raise TimeoutError(f"eFlesh data stale ({age:.2f}s old)")
-            return self._latest.copy()
+            return self._latest_full.copy(), self._latest_t, self.samples
 
     def table_pos(self, raw_pos: float, homing_offset: int | None = None) -> float:
         """Convert a raw Present_Position read now into the table's position frame."""
@@ -623,7 +660,8 @@ class GripperTactile:
     ) -> tuple[np.ndarray, np.ndarray]:
         """(corrected (N,3), raw (N,3)) for the current gripper position (raw servo ticks).
         raw_pos None = position unknown: no crosstalk correction, no re-zeroing."""
-        b = self.raw()
+        self.last_snapshot = snap = self.snapshot()
+        b = snap[0][:, 1:].copy()
         pos = None if raw_pos is None else self.table_pos(raw_pos, homing_offset)
         xt = self.expected_crosstalk(pos)
         if self.baseline is None:
@@ -748,6 +786,7 @@ class OB15Tactile:
     def __init__(self, config: OB15TactileConfig):
         self._arms = [_Arm(name, cfg) for name, cfg in config.arms().items()]
         self._features = ob15_tactile_features(config)
+        self.record_raw = config.record_raw
         for what, values in (
             ("port", [a.cfg.port for a in self._arms]),
             ("gripper_motor", [a.cfg.gripper_motor for a in self._arms]),
@@ -798,6 +837,7 @@ class OB15Tactile:
         """Tactile values for the robot observation ``obs``. Always every declared key: a sensor that
         fails mid-session gives zeros and one warning, so the state keeps its size."""
         out: dict[str, float] = {}
+        raw: dict[str, float] = {}
         for arm in self._arms:
             raw_pos, homing = None, None
             arm.norm_last = obs.get(arm.key)
@@ -809,6 +849,7 @@ class OB15Tactile:
                 )
             try:
                 values = arm.sensor.observation(raw_pos, homing)
+                ok = True
                 if arm.failing:
                     logger.warning(f"tactile.{arm.name}: readings are back")
                 arm.failing = False
@@ -819,8 +860,98 @@ class OB15Tactile:
                     )
                 arm.failing = True
                 values = dict.fromkeys(tactile_feature_names(arm.cfg.num_mags, arm.cfg.add_force), 0.0)
+                ok = False
             out.update({arm.prefix + k: v for k, v in values.items()})
-        return {k: out[k] for k in self._features}
+            if self.record_raw:
+                raw.update(self._raw_values(arm, ok, raw_pos))
+        return {**{k: out[k] for k in self._features}, **raw}
+
+    @staticmethod
+    def _raw_values(arm: _Arm, ok: bool, raw_pos: float | None) -> dict[str, float]:
+        """The record this observation used, as sent, and when it arrived. Zeros (valid 0) without one."""
+        sensor, n = arm.sensor, arm.cfg.num_mags
+        snap = sensor.last_snapshot if ok else None
+        values = snap[0].reshape(-1) if snap is not None else np.zeros(n * len(RAW_FIELDS))
+        arrived = snap[1] if snap is not None else (sensor._latest_t or None)
+        sync = (
+            float(snap is not None),
+            -1.0 if arrived is None else (time.time() - arrived) * 1000.0,
+            float(snap[2] if snap is not None else sensor.samples),
+            -1.0 if raw_pos is None else float(raw_pos),
+        )
+        return {
+            **dict(zip(raw_feature_names(n, arm.prefix), (float(v) for v in values), strict=True)),
+            **dict(zip(raw_sync_names(arm.prefix), sync, strict=True)),
+        }
+
+    def dataset_features(self, calibration: Mapping[str, Any]) -> dict[str, dict]:
+        """Dataset columns for the raw readings (outside observation.state), with what is needed to
+        process them again later in each column's "info". Empty unless record_raw."""
+        if not self.record_raw:
+            return {}
+        feats: dict[str, dict] = {}
+        for arm in self._arms:
+            names = raw_feature_names(arm.cfg.num_mags, arm.prefix)
+            feats[f"observation.tactile.{arm.name}"] = {
+                "dtype": "float32",
+                "shape": (len(names),),
+                "names": names,
+                "info": self._raw_info(arm, calibration),
+            }
+            sync = raw_sync_names(arm.prefix)
+            feats[f"observation.tactile.{arm.name}_sync"] = {
+                "dtype": "float32",
+                "shape": (len(sync),),
+                "names": sync,
+            }
+        return feats
+
+    @staticmethod
+    def _raw_info(arm: _Arm, calibration: Mapping[str, Any]) -> dict[str, Any]:
+        cfg, sensor, table = arm.cfg, arm.sensor, arm.sensor.table
+        cal = calibration.get(cfg.gripper_motor)
+        zero_path = sensor.baseline_path()
+        try:
+            zero = (
+                json.loads(zero_path.read_text()) if zero_path is not None and zero_path.is_file() else None
+            )
+        except (OSError, ValueError):
+            zero = None
+        return {
+            "about": (
+                "eFlesh 10X board records as sent: the newest record when the frame was observed, the same one the "
+                "tactile values in observation.state were computed from. f1 = finger 1 (STEMMA QT socket), f2 = "
+                "finger 2 (pads); chips c0-c4 each. t in deg C, x/y/z in uT. Raw ticks of a LeRobot gripper "
+                "position p (0-100): range_min + f * (range_max - range_min), f = p / 100, or 1 - p / 100 with "
+                "drive_mode 1. Table lookup: ticks + homing_offset - table_homing_offset."
+            ),
+            "board_serial": board_id(cfg.port),
+            "port": cfg.port,
+            "gripper_motor": cfg.gripper_motor,
+            "gripper_calibration": None
+            if cal is None
+            else {k: int(getattr(cal, k)) for k in ("homing_offset", "drive_mode", "range_min", "range_max")},
+            "closed_is_high_raw": cfg.closed_is_high_raw,
+            "crosstalk_table": None
+            if table is None
+            else {
+                "file": table.path,
+                "sha256": table.sha256,
+                "table_homing_offset": cfg.table_homing_offset
+                if cfg.table_homing_offset is not None
+                else table.homing_offset,
+            },
+            "saved_zero": None
+            if zero is None
+            else {k: zero.get(k) for k in ("file", "saved_at", "table_sha256", "baseline")} | {"file": str(zero_path)},
+            "online_processing": {
+                k: getattr(cfg, k)
+                for k in (
+                    "rezero_below", "rezero_rate", "touch_deadband", "steady_s", "steady_band", "fully_open_ticks",
+                    "baseline_tolerance", "touch_base", "touch_xtalk_frac", "stale_timeout_s",
+                )
+            },
+        }  # fmt: skip
 
     def limit_action(self, action: dict[str, Any], calibration: Mapping[str, Any]) -> dict[str, Any]:
         """Limit how the grippers close: never faster than close_speed_max, slowly from first contact, and

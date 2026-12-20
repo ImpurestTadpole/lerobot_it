@@ -103,20 +103,48 @@ Force left after correction, median / worst: left 3.8 / 60 (finger 1) and 3.5 / 
 4.1 / 25. Missing: light-grasp signal to compare with, 20 grasps, 10 slips, 30 min drift. The right gripper's open
 readings wandered by up to about 80 on 18 Dec, cause unknown, so drift matters.
 
-## Gate 3: LeRobot integration - needs changes to what exists
+## Gate 3: LeRobot integration - raw values recorded, other changes still open
 
 Integration for both grippers is on this branch and installed on the Jetson, disabled by default. Compared with the plan:
 
 | Plan | Now |
 |---|---|
-| Raw values stored | Corrected values stored; raw values are lost |
-| New keys `observation.tactile.left/right` | Added to the end of `observation.state`, which changes its size |
+| Raw values stored | Done (21 Dec 2026): raw readings in their own columns, see below; corrected values stay in `observation.state` |
+| New keys `observation.tactile.left/right` | Raw readings there; the corrected values were already added to the end of `observation.state` (83 values with "all") |
 | Repeat the last value when stale, and count it | Sends zeros and logs one error |
 | Reconnect after an error | No reconnect |
 | Refuse to start if a sensor is absent | Done, also for swapped boards or tables |
-| Tare and correction in processing code | Done on the robot (the contact stop needs it there too) |
+| Tare and correction in processing code | Done on the robot (the contact stop needs it there too); can now be redone offline from the raw columns |
+| `tactile_mode` processor, old datasets padded | Not built |
 
-Do not record datasets to keep with tactile enabled until this is changed.
+Datasets recorded from the raw-values commit on keep everything needed to process them again.
+
+### Raw values in the dataset (21 Dec 2026)
+
+With tactile enabled (`--robot.tactile.record_raw=false` turns it off), each frame stores:
+
+| Column | Values |
+|---|---|
+| `observation.tactile.left`, `.right` | 40: `<arm>_raw_f<f>c<c>.<t\|x\|y\|z>`, the board record as sent (t in deg C, x/y/z in uT) |
+| `observation.tactile.left_sync`, `.right_sync` | 4: `valid` (0 = no reading, values zero), `age_ms`, `count` (records since connect), `gripper_ticks` (-1 = unknown) |
+
+- Timing: the newest record when the robot is observed, the same one the corrected values in `observation.state` were
+  computed from. No median, no smoothing. The board sends about 260 records/s, so it is normally 0-4 ms old; the
+  exact age is stored per frame. Older than `stale_timeout_s` (0.5 s): no reading, `valid` 0 and zeros.
+- `count` rises by about 8-9 per frame at 30 fps; a smaller step means records were lost. It is float32, so it stays
+  exact for about 18 h after a connect.
+- `meta/info.json`, `features["observation.tactile.<arm>"]["info"]`: board serial, port, gripper calibration, table file
+  and sha256, the table's homing offset, the saved zero, the online processing settings, and how to turn a gripper
+  position into table ticks. On `--resume` the info stays as written in the first session.
+- `observation.state` and the action are unchanged.
+- Policies: LeRobot lists the new columns as extra state inputs, but ACT, Diffusion, pi0 and SmolVLA only feed
+  `observation.state` and the images to the network. Checked with ACT on a recorded test dataset: one training
+  step works, and it gives the same action with or without the raw columns at inference, and runs without them.
+- Cost (tools/tactile/raw_cost.py, PC): +0.05 ms per frame; saving an episode takes about 0.3 s longer per minute
+  of recording. Size: +0.39 MB per minute with real readings (0.85 MB with synthetic noise). The parquet of the last
+  handover recording was about 1 MB per minute without them.
+- Not stored: the full 260 Hz stream (Owen chose 30 per second), and raw values from `lerobot-rollout` or the
+  remote client.
 
 ## First motor run and the changes it led to (20 Dec 2026)
 

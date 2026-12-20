@@ -637,6 +637,10 @@ def record(
             use_videos=cfg.dataset.video,
         ),
     )
+    # Robot-owned columns outside observation.state (OB15: raw fingertip readings). Their "info" is not
+    # compared on --resume.
+    if hasattr(robot, "extra_dataset_features"):
+        dataset_features.update(robot.extra_dataset_features())
 
     dataset = None
     listener = None
