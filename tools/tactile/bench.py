@@ -29,6 +29,7 @@ AXES = [f"f{f}_chip{c}_{a}" for f in (1, 2) for c in range(5) for a in "xyz"]
 FULL_SCALE = np.tile([2.4 * 32768, 2.4 * 32768, 3.872 * 32768], 10)
 CLIP_FRACTION = 0.95
 MIN_RATE_HZ, MAX_JITTER, MIN_SNR = 100.0, 0.20, 10.0
+MAX_NOISE = 5.0  # uT, std within 1 s, so that slow shifts are not counted as noise
 CORNERS = ("corner 1", "corner 2", "corner 3", "corner 4")
 PRESSES = [("light", "LIGHT touch, centre"), ("centre", "press the CENTRE")]
 PRESSES += [(c.replace(" ", ""), f"press {c.upper()} (go round clockwise)") for c in CORNERS]
@@ -44,6 +45,7 @@ class Board:
         self.s = serial.Serial(port, 115200, timeout=0.2)
         self.s.reset_input_buffer()
         self.buf, self.skipped, self.synced = b"", 0, False
+        self.temps = []  # chip temperatures (deg C) of every record
 
     def records(self):
         """New (host time, 30 raw values) since the last call; waits for at least some bytes."""
@@ -56,6 +58,7 @@ class Board:
                 v = np.frombuffer(self.buf[i : i + PAYLOAD], "<f4").reshape(10, 4)
                 if np.isfinite(v).all() and (np.abs(v) < 2e5).all():
                     out.append((now, v[:, 1:].ravel().astype(float)))
+                    self.temps.append(v[:, 0].astype(float))
                     self.synced = True
                     i += RECORD
                     continue
@@ -119,7 +122,7 @@ def cmd_stream(board, args):
 def cmd_noise(board, args):
     print(f"Hands off both fingertips for {args.seconds:.0f} s ...")
     board.capture(0.5)  # discard what was queued
-    board.skipped = 0
+    board.skipped, board.temps = 0, []
     t, v = board.capture(args.seconds)
     print_timing(t, v)
     print(f"bad bytes: {board.skipped}")
@@ -128,7 +131,18 @@ def cmd_noise(board, args):
     print(f"\n{'axis':>14} {'mean':>9} {'std':>7} {'drift':>7}   (uT)")
     for name, m, s, d in zip(AXES, v.mean(axis=0), v.std(axis=0), drift, strict=True):
         print(f"{name:>14} {m:9.1f} {s:7.2f} {d:7.1f}")
-    print(f"\nworst std {v.std(axis=0).max():.2f} uT, worst drift {np.abs(drift).max():.1f} uT")
+    seconds = np.array([w.std(axis=0) for w in np.array_split(v, max(1, round(t[-1] - t[0])))])
+    noise = np.median(seconds, axis=0).max()
+    print(
+        f"\nnoise within 1 s, worst axis: {noise:.2f} uT (need <= {MAX_NOISE:.0f}): {verdict(noise <= MAX_NOISE)}"
+    )
+    print(
+        f"slow shift over the run, worst axis: {np.abs(drift).max():.1f} uT (std over the whole run {v.std(axis=0).max():.1f})"
+    )
+    temps = np.array(board.temps)
+    for f in (0, 1):
+        chips = temps[:, f * 5 : f * 5 + 5].mean(axis=1)
+        print(f"finger {f + 1} chip temperature: {chips[:n].mean():.1f} -> {chips[-n:].mean():.1f} C")
 
 
 def cmd_log(board, args):

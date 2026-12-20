@@ -23,9 +23,34 @@ touching the pads" is assumed; the low noise and drift fit that.
 Noise is about 2.3 uT on x and y and 3.7 uT on z, so a light touch must reach about 23 uT (x, y) or 37 uT (z).
 Highest reading in earlier tests: 5,754 uT, under 5 % of full scale, so clipping is unlikely.
 
-Likely fix for the rate: `~/eFlesh/arduino/10X_eflesh_stream_rp2040_400k`, the same firmware with the I2C clock at
-400 kHz, as in the stock firmware. It compiles; it has not been flashed or tried. The faster clock tolerates long
-wires less well, so check it for bus resets and bad data before keeping it.
+### 400 kHz firmware, left board, 19 Dec 2026
+
+| Run | Rate | Jitter | Bad bytes | Noise within 1 s | Slow shift |
+|---|---|---|---|---|---|
+| 60 s | 257.4 Hz | 8 % | 0 | 4.0 uT (whole run) | 3.4 uT |
+| 300 s | 258.5 Hz | 9 % | 0 | not measured | 30.2 uT |
+| 300 s, both boards together | 260.6 Hz | 10 % | 0 | 3.95 uT | 31.1 uT |
+| Right board in that joint run (old firmware) | 80.0 Hz | 4 % | 0 | 4.02 uT | 13.9 uT |
+
+It meets the rate, jitter and data checks. It was rolled back because the keep rule (std under 5 uT over the whole run)
+counted slow shifts as noise. That rule was wrong; the rule is now std within 1 s. The right board, on the old firmware,
+broke the same rule. Both boards are on the 100 kHz firmware now.
+
+### Slow shifts at rest
+
+Between and during these runs the resting values moved by up to 59 uT on one axis, on both grippers, whichever firmware
+was used. That is more than the 25 uT touch threshold. Two terms explain almost all of it (about 98 % of the sideways part):
+
+1. z shrinks towards zero by 0.7-1.0 %, on all four fingers, whichever way the magnets face. Magnets weakening as they
+   warm by very roughly 8 C would do this. Not confirmed: temperature was not logged. `bench.py noise` now shows it.
+2. x and y shift by the same amount on all five chips of a finger (up to 70 uT), once the chips' mounting angles on the
+   board are allowed for (chips 0-4: 0, 0, 90, 180, 270 degrees). An outside magnetic field would do this, such as the
+   Earth's field (about 50 uT) as the arm turns, or steel or a magnet nearby. A pad sliding slightly sideways would look
+   the same, so the cause is not confirmed.
+
+Consequences: a tare at episode start is not enough if the arm turns the gripper during the episode. Term 2 could be
+removed by subtracting the shift common to all five chips, but that also removes real sideways force, so test it first.
+Stage 2 needs an extra test: turn the empty, open gripper through its working angles and log the readings.
 
 To run, for each side, with the gripper powered off or still and nothing else using the board:
 
