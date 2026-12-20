@@ -2,9 +2,26 @@
 
 ## Stage 0: discovery - done (19 Dec 2026)
 
-See `HARDWARE.md`. The udev rules are written but not installed. No motors were used.
+See `HARDWARE.md`. The udev rules are installed. No motors were used.
 
-## Gate 1: bench test - in progress
+## Gate 1: bench test - press tests still to do
+
+Both boards now run the 400 kHz firmware. Hands-off test on the Jetson, 19 Dec 2026 (60 s / 300 s):
+
+| Check | Needed | Left | Right | Result |
+|---|---|---|---|---|
+| Rate | >= 100 Hz | 257.5 / 257.4 Hz | 260.7 / 260.7 Hz | PASS |
+| Jitter | < 20 % | 8 / 8 % | 10 / 10 % | PASS |
+| Bad bytes | 0 | 0 / 0 | 0 / 0 | PASS |
+| Noise within 1 s, worst axis | <= 5 uT | 3.83 / 3.86 uT | 3.66 / 3.68 uT | PASS |
+| Slow shift, worst axis | - | 3.9 / 14.0 uT | 2.9 / 25.8 uT | see below |
+| Light touch | > 10 x noise std | not run | not run | needs Owen |
+| Clipping on a hard press | none | not run | not run | needs Owen |
+
+The right board shifted 25.8 uT in 5 minutes while its finger 1 stayed at 26.5 C, so chip warming does not explain that
+shift. The cause is still unknown.
+
+### First test, old 100 kHz firmware
 
 Hands-off noise test on the Jetson, 60 s per side, 19 Dec 2026, installed (100 kHz) firmware. Run remotely, so "nobody
 touching the pads" is assumed; the low noise and drift fit that.
@@ -34,7 +51,7 @@ Highest reading in earlier tests: 5,754 uT, under 5 % of full scale, so clipping
 
 It meets the rate, jitter and data checks. It was rolled back because the keep rule (std under 5 uT over the whole run)
 counted slow shifts as noise. That rule was wrong; the rule is now std within 1 s. The right board, on the old firmware,
-broke the same rule. Both boards are on the 100 kHz firmware now.
+broke the same rule. It was flashed again later the same day, see the top of this section.
 
 ### Slow shifts at rest
 

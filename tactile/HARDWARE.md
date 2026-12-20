@@ -14,14 +14,16 @@ Checked 19 Dec 2026. Sources: device listing on the Jetson, the firmware source,
 | Gripper homing offset | 477 | -1307 |
 | Interference table (`~/eFlesh/tools`) | `gripper_xtalk_table_new_tips.npz` | `gripper_xtalk_table_gripper2.npz` |
 
-Always open a board by `/dev/serial/by-id/...`; `ttyACM` numbers change.
+Always open a board by `/dev/ob15_tactile_*` or `/dev/serial/by-id/...`; `ttyACM` numbers change.
 
 ## Firmware
 
-- Loaded on both: `~/eFlesh/arduino/10X_eflesh_stream_rp2040`. It reads both I2C buses, so two stock boards with
+- Loaded on both since 19 Dec 2026: `~/eFlesh/arduino/10X_eflesh_stream_rp2040_400k` (.uf2 sha256 `eea742f5...`). It reads both I2C buses, so two stock boards with
   the same addresses work on one QT Py. The stock `5X_eflesh_stream` reads one board only and is not used.
 - Fingertips are detected at start-up only. After plugging one in, press RESET once.
-- Chip settings: gain 1, resolution 2, digital filter 4, burst mode. I2C clock 100 kHz.
+- Chip settings: gain 1, resolution 2, digital filter 4, burst mode. I2C clock 400 kHz.
+- Rollback: `10X_eflesh_stream_rp2040` (100 kHz, about 80 Hz, sha256 `68220be6...`). Both .uf2 files and `flash_side.sh`
+  are in `~/eFlesh/firmware` on the Jetson.
 
 ## Data
 
@@ -30,11 +32,12 @@ Always open a board by `/dev/serial/by-id/...`; `ttyACM` numbers change.
 - 30 magnetic values per gripper: 15 per finger. Units: x, y, z in microtesla, t in degrees C.
 - Smallest step: 2.4 uT (x, y), 3.9 uT (z). Full scale: about +/-78,600 uT (x, y) and +/-126,900 uT (z).
 - A fingertip that was not detected sends zeros. Text lines starting with `#` can appear between records.
-- Rate: 79.6 Hz left, 80.0 Hz right, limited by the 100 kHz I2C clock.
+- Rate: 257 Hz left, 261 Hz right.
 
-## Stable device names (not installed)
+## Stable device names (installed 19 Dec 2026)
 
-`tactile/udev/99-ob15-tactile.rules` gives `/dev/ob15_tactile_left` and `/dev/ob15_tactile_right`. On the Jetson:
+`tactile/udev/99-ob15-tactile.rules` gives `/dev/ob15_tactile_left` and `/dev/ob15_tactile_right`. They survive a reboot.
+The code still uses the by-id paths by default. To install again on the Jetson:
 
     sudo cp tactile/udev/99-ob15-tactile.rules /etc/udev/rules.d/
     sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=tty
