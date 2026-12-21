@@ -128,6 +128,20 @@ class GripperTactileConfig:
     contact_slow_speed: float = 15.0
     contact_slow_reopen: float = 5.0
     contact_slow_clear_s: float = 0.2
+    # Re-grip: when a contact stop lets go (force below contact_stop_release) with the trigger still closing,
+    # and the force is below contact_regrip_below (None = contact_stop_release), close at contact_regrip_speed
+    # (% of the range per second) until both pads are firm again (contact_regrip_firm; None =
+    # contact_stop_release), then brake and go on as slow closing. The block nearly dropped in a handover when
+    # the other gripper let go and slow closing took 1.2 s to grip again (2026-12-21). It ends contact_regrip_travel
+    # (% of the range) past the point the stop held, so an object that gives way is not crushed at speed (that
+    # needed 12 % in the handover; the object that gave way on 2026-12-20 had already let the jaws 15 % further).
+    # At most contact_regrip_max times per grasp; the count starts again once the gripper is opened.
+    # contact_regrip_speed = 0 turns it off.
+    contact_regrip_speed: float = 125.0
+    contact_regrip_travel: float = 15.0
+    contact_regrip_below: float | None = None
+    contact_regrip_firm: float | None = None
+    contact_regrip_max: int = 2
     # Closing never goes faster than this (% of the range per second; 125 = a full close in 0.8 s), also
     # without contact and with contact_stop off: at full speed (~170) the jaws went ~11 % past a contact
     # stop and the force reached 1687 with the limit at 600 (2026-12-20). Opening is not limited. 0 = off.
@@ -218,8 +232,26 @@ class SlowClose:
     MAX_LEAD = 15.0  # the target never runs further ahead of the jaws, so they can't jump if an object goes
     MAX_DT = 0.1  # a stalled control loop must not add up to one big step
 
-    def __init__(self, force: float, speed: float, reopen: float, clear_s: float = 0.2, sign: int = 1):
+    def __init__(
+        self,
+        force: float,
+        speed: float,
+        reopen: float,
+        clear_s: float = 0.2,
+        sign: int = 1,
+        regrip_speed: float = 0.0,
+        regrip_below: float = 0.0,
+        regrip_firm: float = 0.0,
+        regrip_max: int = 0,
+        regrip_travel: float = 15.0,
+    ):
         self.force, self.speed, self.reopen, self.clear_s, self.sign = force, speed, reopen, clear_s, sign
+        self.regrip_speed, self.regrip_below, self.regrip_firm = regrip_speed, regrip_below, regrip_firm
+        self.regrip_max, self.regrip_travel = regrip_max, regrip_travel
+        self._hold_at = 0.0  # where the last contact stop held
+        self.regrip = False  # closing at regrip_speed now
+        self.regrips = 0  # re-grips in this grasp
+        self._armed = False  # a contact stop let go: a re-grip may start
         self.target: float | None = None  # most closed position allowed now; None = not limiting
         self._furthest = 0.0  # most closed position of the jaws while limiting
         self._clear_since: float | None = None
@@ -233,9 +265,13 @@ class SlowClose:
         held: float | None,
         now: float,
         no_touch: bool = False,
+        released: bool = False,
+        strongest: float | None = None,
     ) -> float:
         """Goal to send. ``force`` None = unknown; ``held`` = position held by the contact stop, if any;
-        ``no_touch`` = both pads are known to feel nothing (never True for a missing reading)."""
+        ``no_touch`` = both pads are known to feel nothing (never True for a missing reading); ``released`` =
+        the contact stop has just let go; ``strongest`` = the strongest pad's force (``force`` counts only
+        when both pads feel it), default ``force``."""
         if self.speed <= 0:
             return goal if held is None else held
         g, p = self.sign * goal, self.sign * present
@@ -248,8 +284,22 @@ class SlowClose:
         elif self._clear_since is None:
             self._clear_since = now
         if held is not None:
-            self.target = self.sign * held
+            self.target = self._hold_at = self.sign * held
+            self.regrip = self._armed = False
             return held
+        self._armed |= released and self.regrip_speed > 0
+        closing = g > p + 0.5  # the trigger asks for more than where the jaws are
+        strongest = force if strongest is None else strongest
+        collapsed = strongest is not None and strongest < self.regrip_below
+        if self._armed and self.target is not None and closing and collapsed:
+            self._armed = False
+            if self.regrips < self.regrip_max:
+                self.regrip, self.regrips = True, self.regrips + 1
+        if self.regrip and (force is None or not closing):
+            self.regrip = False  # blind, or the trigger no longer closes: slow closing as before
+        elif self.regrip and (force >= self.regrip_firm or p >= self._hold_at + self.regrip_travel):
+            self.regrip = False
+            self.target, dt = p, 0.0  # firm again, or far enough: brake, as at first contact
         if contact and self.target is None:
             self.target, dt = p, 0.0  # brake
         elif not contact and (g < self._furthest - self.reopen or g < open_end + self.reopen):
@@ -257,10 +307,13 @@ class SlowClose:
         elif self._clear_since is not None and now - self._clear_since >= self.clear_s:
             self.target = None  # nothing there any more
         if self.target is None:
+            self.regrip = self._armed = False
+            self.regrips = 0
             return goal
+        speed = self.regrip_speed if self.regrip else self.speed
         # Never behind the jaws: momentum carries them past the braking point, and pulling them back
         # took them off a lightly touched object (2026-12-20).
-        self.target = min(max(self.target, p) + self.speed * dt, p + self.MAX_LEAD, max(g, p))
+        self.target = min(max(self.target, p) + speed * dt, p + self.MAX_LEAD, max(g, p))
         return self.sign * min(g, self.target)
 
 
@@ -764,11 +817,17 @@ class _Arm:
         )
         self.norm_last: float | None = None  # gripper position of the latest observation, LeRobot units
         self.hold_norm: float | None = None  # position held by the contact stop, LeRobot units
+        release = self.cfg.contact_stop_release
         self.slow = SlowClose(
             self.cfg.contact_slow_force,
             self.cfg.contact_slow_speed,
             self.cfg.contact_slow_reopen,
             self.cfg.contact_slow_clear_s,
+            regrip_speed=self.cfg.contact_regrip_speed,
+            regrip_below=release if self.cfg.contact_regrip_below is None else self.cfg.contact_regrip_below,
+            regrip_firm=release if self.cfg.contact_regrip_firm is None else self.cfg.contact_regrip_firm,
+            regrip_max=self.cfg.contact_regrip_max,
+            regrip_travel=self.cfg.contact_regrip_travel,
         )
         self.cap = CloseSpeedCap(self.cfg.close_speed_max)
         self.stopping = False
@@ -1000,5 +1059,9 @@ class OB15Tactile:
         arm.stopping = stopped
         goal = float(action[arm.key])
         held = arm.hold_norm if stopped else None
-        sent = arm.slow.update(goal, arm.norm_last, known, held, self._clock(), no_touch)
+        released = prev_hold is not None and arm.stop.hold is None
+        if released and arm.slow.regrips < arm.slow.regrip_max and arm.slow.regrip_speed > 0:
+            logger.info(f"tactile.{arm.name}: contact stop let go at force {force:.0f}; re-grip allowed")
+        strongest = None if known is None else force
+        sent = arm.slow.update(goal, arm.norm_last, known, held, self._clock(), no_touch, released, strongest)
         return action if sent == goal else {**action, arm.key: sent}

@@ -419,7 +419,7 @@ def test_contact_stop_band_hold_release_and_opening(make_robot, rig):
     see(robot, rig, left=39.0, touch_left=(900.0, 0.0))
     close_both(robot)  # held again
     see(robot, rig, left=39.0, touch_left=(700.0, 0.0))
-    assert 39.0 < close_both(robot)[0] < 43.0  # released, but closing only slowly
+    assert 43.0 < close_both(robot)[0] <= 54.0  # released with the trigger closing: re-grip, at most 15 ahead
     see(robot, rig, left=39.0, touch_left=(0.0, 0.0))
     assert close_both(robot, 10.0)[0] == 10.0  # opened and let go: full speed again
     assert close_both(robot)[0] == 90.0
@@ -727,7 +727,9 @@ def test_one_pad_still_stops_at_the_limit(stop_only):
     assert stop_only("left", 60.0, 100.0, (300.0, 10.0)) == 100.0
     assert stop_only("left", 61.0, 100.0, (650.0, 10.0)) == 61.0  # the 600 stop acts on either pad
     assert stop_only("left", 61.0, 100.0, (500.0, 10.0)) == 61.0  # held inside the band
-    assert stop_only("left", 61.0, 100.0, (400.0, 10.0)) < 63.0  # released, closing slowly
+    # released with the trigger closing: re-grip at 125 %/s, and the stop on one pad still catches it
+    assert stop_only("left", 61.0, 100.0, (400.0, 10.0)) == pytest.approx(61.0 + 125.0 * FRAME_S)
+    assert stop_only("left", 62.0, 100.0, (650.0, 10.0)) == 62.0
 
 
 def test_handover_closing_past_the_other_gripper(stop_only):
@@ -1246,3 +1248,131 @@ def test_record_stores_raw_readings_that_read_back(rig, tmp_path, monkeypatch, c
     # Policies see them as extra state inputs; observation.state is still the one they are built on.
     pf = dataset_to_policy_features(ds.features)
     assert pf["observation.state"].shape == (83,) and pf["observation.tactile.left"].shape == (40,)
+
+
+# --- re-grip after a contact stop lets go -------------------------------------------------------------------
+# Left gripper in handovers, the right one letting go of the block: (position, finger 1, finger 2) per frame.
+# The trigger was held closed; the recorded commands are the limited ones, so it is taken as 99.
+LEFT_012437_186_256 = [
+    (47.0, 6, 15), (50.9, 94, 76), (54.7, 221, 162), (58.3, 419, 297), (61.4, 621, 429), (63.1, 746, 499), (63.5, 797, 539), (63.2, 779, 538), (61.6, 709, 478), (61.0, 645, 426), (60.9, 634, 419), (60.6, 625, 414), (60.6, 606, 405), (60.3, 593, 390), (60.2, 582, 387), (60.2, 574, 383), (60.2, 582, 387), (60.2, 578, 385), (60.2, 574, 382), (60.2, 578, 386), (60.2, 570, 390), (60.2, 570, 384), (60.2, 554, 390), (60.2, 490, 354), (60.2, 326, 234), (60.3, 216, 157), (60.6, 94, 70), (60.9, 78, 63), (61.2, 63, 58), (61.6, 50, 56), (61.9, 44, 49), (62.5, 41, 53), (62.9, 47, 54), (63.2, 61, 71), (63.7, 73, 78), (64.1, 100, 100), (64.4, 115, 108), (64.6, 122, 119), (65.2, 141, 145), (65.5, 159, 150), (65.8, 173, 165), (66.2, 173, 179), (66.6, 196, 202), (66.8, 200, 225), (67.2, 217, 242), (67.6, 231, 263), (67.8, 243, 272), (68.1, 251, 291), (68.5, 273, 319), (68.9, 284, 331), (69.1, 281, 340), (69.6, 297, 362), (70.0, 314, 385), (70.4, 326, 400), (70.6, 345, 420), (70.9, 356, 434), (71.2, 366, 454), (71.7, 387, 484), (72.0, 403, 509), (72.2, 418, 516), (72.5, 421, 522), (72.8, 438, 541), (73.1, 459, 571), (73.4, 473, 582), (73.6, 487, 593), (73.9, 502, 624), (74.0, 514, 632), (73.8, 517, 638), (72.5, 480, 579), (72.1, 469, 573), (72.1, 458, 563),
+]  # fmt: skip
+LEFT_224314_EP1_255_299 = [
+    (66.7, 615, 687), (66.5, 607, 674), (66.0, 566, 643), (66.0, 566, 631), (65.6, 547, 612), (65.5, 536, 604), (65.2, 534, 590), (65.0, 511, 577), (65.0, 497, 570), (65.0, 442, 517), (65.0, 411, 462), (65.0, 380, 426), (65.0, 344, 388), (65.0, 286, 321), (65.1, 271, 307), (65.3, 258, 297), (65.6, 260, 299), (66.0, 272, 300), (66.2, 278, 308), (66.5, 293, 317), (66.8, 321, 326), (67.1, 333, 328), (67.5, 352, 345), (67.7, 368, 353), (68.0, 376, 368), (68.3, 401, 385), (68.7, 418, 410), (68.9, 435, 414), (69.4, 453, 437), (69.7, 471, 456), (70.0, 501, 480), (70.4, 516, 485), (70.6, 541, 503), (70.9, 552, 510), (71.3, 581, 533), (71.7, 609, 543), (71.7, 618, 551), (71.8, 621, 555), (71.5, 611, 532), (70.3, 578, 492), (70.0, 550, 469), (70.0, 544, 470), (70.0, 549, 480), (70.0, 542, 484), (70.0, 546, 476),
+]  # fmt: skip
+LEFT_224314_EP2_222_261 = [
+    (68.2, 507, 362), (69.5, 593, 438), (69.6, 624, 453), (68.9, 614, 443), (68.2, 592, 430), (68.1, 581, 421), (68.1, 589, 427), (68.1, 592, 421), (68.1, 588, 425), (68.1, 597, 423), (68.1, 588, 429), (68.1, 600, 427), (68.1, 588, 429), (68.1, 586, 433), (68.1, 530, 434), (68.1, 443, 416), (68.1, 419, 399), (68.1, 405, 398), (68.1, 392, 393), (68.1, 386, 399), (68.2, 385, 403), (68.5, 389, 405), (68.7, 397, 403), (69.1, 403, 425), (69.3, 420, 443), (69.6, 430, 462), (69.9, 452, 480), (70.4, 475, 493), (70.6, 495, 516), (70.8, 504, 524), (71.2, 521, 537), (71.6, 555, 538), (71.9, 571, 540), (72.1, 592, 541), (72.4, 599, 535), (72.6, 609, 541), (72.7, 626, 548), (72.3, 628, 556), (71.2, 587, 527), (71.0, 568, 522),
+]  # fmt: skip
+
+
+def _handover_step(rig, regrip):
+    """The fake rig's crosstalk differs from the real gripper's, so its touch threshold would call the
+    light contact after the release "nothing there"; the real pads kept touch on. Touch stays on here."""
+    cfg = rig["config"]()
+    cfg.left.touch_base = cfg.left.touch_xtalk_frac = 0.0
+    if not regrip:
+        cfg.left.contact_regrip_speed = 0.0
+    return make_step(cfg)
+
+
+@pytest.mark.parametrize(
+    "frames, first, stop, release, firm, again",
+    [
+        (LEFT_012437_186_256, 186, 190, 210, 242, 251),  # the block nearly dropped
+        (LEFT_224314_EP1_255_299, 255, 255, 266, 283, 290),
+        (LEFT_224314_EP2_222_261, 222, 224, 237, 247, 257),
+    ],
+    ids=["012437", "224314-ep1", "224314-ep2"],
+)
+def test_replay_regrip_after_the_other_gripper_lets_go(rig, frames, first, stop, release, firm, again):
+    dt = 1 / 29.9
+    stop_only, no_regrip = _handover_step(rig, True), _handover_step(rig, False)
+    stop_only("left", frames[0][0], frames[0][0], 10.0, dt)
+    no_regrip("left", frames[0][0], frames[0][0], 10.0, dt)
+    new = [stop_only("left", pos, 99.0, (f1, f2), dt) for pos, f1, f2 in frames]
+    old = [no_regrip("left", pos, 99.0, (f1, f2), dt) for pos, f1, f2 in frames]
+    pos = [f[0] for f in frames]
+    k = lambda frame: frame - first  # noqa: E731
+    assert new[: k(release)] == old[: k(release)]  # up to the release nothing changes, the stop included
+    assert new[k(stop)] == old[k(stop)] <= pos[k(stop)] + 0.01
+    # From the release it closes at up to 125 %/s, at most 15 ahead of the jaws; before, it crept at 15 %/s.
+    assert new[k(release)] == pytest.approx(
+        min(pos[k(release)] + 15.0, max(old[k(release) - 1], pos[k(release)]) + 125 * dt)
+    )
+    for i in range(k(release) + 3, k(firm)):
+        assert pos[i] + 10.0 <= new[i] <= pos[i] + 15.0 + 1e-6
+        assert old[i] <= pos[i] + 6.5
+    # Both pads firm again (450): brake there and go on slowly; the stop still holds at 600.
+    assert new[k(firm)] == pytest.approx(pos[k(firm)])
+    for i in range(k(firm), k(again) - 1):  # slow closing: 15 %/s, plus what the jaws moved by themselves
+        assert new[i + 1] - new[i] <= 15.0 * dt + max(pos[i + 1] - pos[i], 0.0) + 1e-6
+    assert new[k(again)] <= pos[k(again)] + 0.01
+
+
+def test_regrip_onto_nothing_is_never_faster_than_the_cap_and_ends_at_the_trigger(capped):
+    pos = 50.0
+    capped("left", pos, pos, 10.0)
+    for _ in range(3):
+        capped("left", pos, 99.0, 700.0)  # held
+    sent = []
+    for _ in range(60):  # the object is gone: nothing on the pads, the jaws follow the command
+        cmd = capped("left", pos, 99.0, 0.0)
+        sent.append(cmd)
+        pos = cmd
+    steps = [b - a for a, b in zip([50.0, *sent], sent, strict=False)]
+    assert max(steps) <= 125.0 * FRAME_S + 1e-6
+    assert sent[-1] == 99.0
+
+
+def test_regrip_stops_after_its_travel_on_an_object_that_gives_way(stop_only):
+    stop_only("left", 60.0, 60.0, 10.0)
+    stop_only("left", 60.0, 99.0, 700.0)  # held at 60
+    pos, sent = 60.0, []
+    for _ in range(20):  # it gives way: the force stays low while the jaws close
+        cmd = stop_only("left", pos, 99.0, 250.0)
+        sent.append(cmd)
+        pos = min(cmd, pos + 3.0)
+    assert max(sent) <= 60.0 + 15.0 + 15.0 + 1e-6  # stopped re-gripping 15 past the hold, braked there
+    late = [b - a for a, b in zip(sent[-8:], sent[-7:], strict=False)]
+    assert all(d <= 15.0 * FRAME_S + 3.0 + 1e-6 for d in late)  # slow closing again (the jaws lag by 3)
+
+
+def test_regrip_does_not_loop(stop_only):
+    stop_only("left", 50.0, 50.0, 10.0)
+    fast = []
+    for _ in range(3):  # stop, collapse, re-grip, firm, stop again...
+        stop_only("left", 50.0, 99.0, 700.0)
+        first = stop_only("left", 50.0, 99.0, 300.0)  # let go
+        fast.append(first > 50.0 + 15.0 * FRAME_S + 1e-6)
+        stop_only("left", 50.0, 99.0, 500.0)  # firm
+    assert fast == [True, True, False]  # contact_regrip_max = 2 per grasp
+    stop_only("left", 50.0, 0.0, 0.0)  # opened and let go
+    stop_only("left", 0.0, 0.0, 0.0)
+    stop_only("left", 50.0, 99.0, 700.0)
+    assert (
+        stop_only("left", 50.0, 99.0, 300.0) > 50.0 + 15.0 * FRAME_S + 1e-6
+    )  # a new grasp may re-grip again
+
+
+def test_regrip_settings(rig):
+    assert LeftGripperTactileConfig().contact_regrip_speed == 125.0
+    slow = 15.0 * FRAME_S
+    cfg = rig["config"]()
+    cfg.left.contact_regrip_speed = 0.0  # off: slow closing as before
+    step = make_step(cfg)
+    step("left", 50.0, 50.0, 10.0)
+    step("left", 50.0, 99.0, 700.0)
+    assert step("left", 50.0, 99.0, 300.0) == pytest.approx(50.0 + slow)
+    cfg = rig["config"]()
+    cfg.left.contact_regrip_speed, cfg.left.contact_regrip_below = 60.0, 200.0
+    step = make_step(cfg)
+    step("left", 50.0, 50.0, 10.0)
+    step("left", 50.0, 99.0, 700.0)
+    assert step("left", 50.0, 99.0, 300.0) == pytest.approx(50.0 + slow)  # 300 is not below 200
+    assert step("left", 50.0, 99.0, 150.0) == pytest.approx(50.0 + slow + 60.0 * FRAME_S)
+
+
+def test_no_regrip_while_the_trigger_is_not_closing(stop_only):
+    stop_only("left", 50.0, 50.0, 10.0)
+    stop_only("left", 50.0, 99.0, 700.0)
+    assert stop_only("left", 50.0, 50.0, 300.0) == 50.0  # let go with the trigger where the jaws are
+    assert stop_only("left", 50.0, 50.0, 300.0) == 50.0

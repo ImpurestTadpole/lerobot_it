@@ -245,6 +245,22 @@ starts only when the other pad is also above `contact_slow_other_pad` (60; 0 = e
 still acts on either pad, and the speed cap is unchanged. A thin or off-centre object that loads only one pad now has
 no slow phase, only the cap and the stop.
 
+### Re-grip after a contact stop lets go (21 Dec 2026)
+
+In a handover (`tactile_test_task_20261221_012437`, left, frames 186-256) the left gripper held the block at the 600 stop
+while the right one still held it. When the right let go, the left force fell 570 -> 44 with the jaws held, the stop
+let go at 450, and slow closing (15 %/s) took about 1.27 s to get back to 450 (the block nearly dropped). The same in
+`224314` episode 1 (736 -> 258) and episode 2 (589 -> 385).
+
+Now, when the stop lets go with the trigger still closing, the gripper re-grips at `contact_regrip_speed` (125 %/s, the
+same as the speed cap) until both pads are back at `contact_regrip_firm` (default the stop's release, 450), then
+brakes and goes on as slow closing; the 600 stop is unchanged. It ends `contact_regrip_travel` (15 %) past the hold
+point, so an object that gives way is not crushed at speed: the handovers needed 12, 4 and 2 %, while the object that
+gave way on 20 Dec had already let the jaws 15 % past the hold. At most `contact_regrip_max` (2) per grasp.
+
+Expected time back to 450 in the 012437 case: about 0.2-0.35 s instead of 1.27 s (11 % of travel at 125 %/s, plus
+0.1-0.2 s of servo lag; a servo model gives 0.22 s). An estimate: not yet tried on the robot.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with
