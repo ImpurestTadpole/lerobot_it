@@ -261,6 +261,23 @@ gave way on 20 Dec had already let the jaws 15 % past the hold. At most `contact
 Expected time back to 450 in the 012437 case: about 0.2-0.35 s instead of 1.27 s (11 % of travel at 125 %/s, plus
 0.1-0.2 s of servo lag; a servo model gives 0.22 s). An estimate: not yet tried on the robot.
 
+### One pad pressed by the arm (21 Dec 2026)
+
+`tactile_test_task_20261221_034007`, left: the gripper came at the block (held by the right one) off-centre, and the
+arm pressed finger 2 flat against it (all five chips, up to 905 / 915) before finger 1 was near. The 600 stop held at
+29-30 %; attempt 1 then crept on to 82 % with nothing between the jaws (finger 2's 50-200 kept slow closing on),
+attempt 2 took 3.7 s from the trigger to the stop.
+
+Now, while only one pad is pressed (the weaker pad at most `contact_slow_other_pad` = 60, or below
+`contact_two_pad_ratio` = 0.25 of the stronger), the stop acts at `contact_stop_one_pad_limit` (1200; it lets go
+in the same proportion, 900 with 600 / 450), and slow closing ends after `contact_slow_clear_s` with only one pad
+(it was: both pads below the touch threshold). Both pads: unchanged. Replays of all three attempts are in the tests.
+
+Expected for attempt 2 (servo model, finger 1 meeting the block at 52 % as in attempts 2 and 3): both pads at about
+0.55 s and the 600 stop at about 0.6 s after the trigger (recorded: 2.6 s and 3.7 s). The peak on finger 2 depends on
+how much the arm's push keeps growing as the jaws close: 700 if it does not, 1100-1650 if it grows at 10-25 per %
+as in the first 0.3 s of attempts 1 and 2. An estimate: not yet tried on the robot.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with

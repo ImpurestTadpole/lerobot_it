@@ -116,9 +116,18 @@ class GripperTactileConfig:
     contact_stop: bool = True  # active only when enabled=True
     contact_stop_limit: float = 1000.0  # stop closing above this force
     contact_stop_release: float = 800.0  # closing allowed again once the force is below this
+    # One pad only (the weaker pad at most contact_slow_other_pad, or below contact_two_pad_ratio of the
+    # stronger one): the arm is pushing one finger against the object, and the jaws must close on for the other
+    # finger to reach it. In a handover the left gripper stopped at 29 % on one pad and took 3.7 s to grip
+    # (2026-12-21). The stop then acts at contact_stop_one_pad_limit instead, and lets go in the same proportion
+    # (1200 -> 900 with 600 / 450); slow closing does not start (see contact_slow_other_pad).
+    contact_stop_one_pad_limit: float = 1200.0
+    contact_two_pad_ratio: float = 0.25
     # Slow closing, part of the contact stop: once the force passes contact_slow_force, or after a stop,
     # the gripper closes at no more than contact_slow_speed (% of its range per second) until both pads
-    # have felt nothing (below the touch threshold) for contact_slow_clear_s, or it is opened by
+    # have felt nothing (below the touch threshold, or the weaker pad at most contact_slow_other_pad: one pad
+    # pressed by the arm kept slow closing on to 82 % with nothing between the jaws, 2026-12-21) for
+    # contact_slow_clear_s, or it is opened by
     # contact_slow_reopen %. Without it, an object that slipped or gave way after a stop let the
     # gripper slam shut (2026-12-20). Opening is never limited. contact_slow_speed = 0 turns it off.
     contact_slow_force: float = 150.0
@@ -269,7 +278,8 @@ class SlowClose:
         strongest: float | None = None,
     ) -> float:
         """Goal to send. ``force`` None = unknown; ``held`` = position held by the contact stop, if any;
-        ``no_touch`` = both pads are known to feel nothing (never True for a missing reading); ``released`` =
+        ``no_touch`` = there is nothing to grip (both pads feel nothing, or only one pad does; never True for a
+        missing reading); ``released`` =
         the contact stop has just let go; ``strongest`` = the strongest pad's force (``force`` counts only
         when both pads feel it), default ``force``."""
         if self.speed <= 0:
@@ -304,7 +314,7 @@ class SlowClose:
             self.target, dt = p, 0.0  # brake
         elif not contact and (g < self._furthest - self.reopen or g < open_end + self.reopen):
             self.target = None  # opened and let go, or the trigger is released with the jaws already open
-        elif self._clear_since is not None and now - self._clear_since >= self.clear_s:
+        elif not self.regrip and self._clear_since is not None and now - self._clear_since >= self.clear_s:
             self.target = None  # nothing there any more
         if self.target is None:
             self.regrip = self._armed = False
@@ -1040,20 +1050,26 @@ class OB15Tactile:
             return action
         try:
             pads = arm.sensor.peek_fingers(present_raw, homing)
-            force = float(pads.max())
-            # Slow closing needs every pad to feel it; the stop acts on the strongest one.
-            known = force if pads.min() > arm.cfg.contact_slow_other_pad else min(force, arm.slow.force)
-            no_touch = arm.sensor.peek_no_touch(present_raw, homing)
+            force, weak = float(pads.max()), float(pads.min())
+            both = weak > arm.cfg.contact_slow_other_pad
+            # Slow closing needs every pad to feel it; the stop acts on the strongest one, at a higher limit
+            # while only one pad is pressed.
+            known = force if both else min(force, arm.slow.force)
+            one_pad = not both or weak < arm.cfg.contact_two_pad_ratio * force
+            limit = max(arm.cfg.contact_stop_one_pad_limit, arm.stop.limit) if one_pad else arm.stop.limit
+            no_touch = not both or arm.sensor.peek_no_touch(present_raw, homing)
         except Exception:  # reported by observation()
             # Blind: keep an existing hold (a force inside the band changes nothing), start no new one.
-            force, known, no_touch = arm.stop.limit, None, False
+            force, known, no_touch, limit = arm.stop.limit, None, False, arm.stop.limit
         prev_hold = arm.stop.hold
-        _, stopped = arm.stop.update(goal_raw, present_raw, force)
+        # The stop compares force * scale with its limit and release: the one-pad limit, same proportions.
+        _, stopped = arm.stop.update(goal_raw, present_raw, force * arm.stop.limit / limit)
         if arm.stop.hold != prev_hold:  # a new hold point is always the present position
             arm.hold_norm = arm.norm_last
         if stopped and not arm.stopping:
             logger.warning(
-                f"Contact stop: {arm.name} fingertip force {force:.0f} > {arm.stop.limit:.0f}, "
+                f"Contact stop: {arm.name} fingertip force {force:.0f} > {limit:.0f}"
+                f"{' (one pad)' if limit != arm.stop.limit else ''}, "
                 "gripper held (opening still allowed)"
             )
         arm.stopping = stopped

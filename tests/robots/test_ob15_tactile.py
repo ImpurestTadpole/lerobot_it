@@ -275,7 +275,7 @@ def test_force_only_features(make_robot, rig, kind):
         == list(robot._state_ft if kind == "ob15" else off.observation_features) + tactile
     )
     assert set(returned(robot)) == set(robot.observation_features)
-    obs = see(robot, rig, left=40.0, right=40.0, touch_left=(1200.0, 0.0), touch_right=(0.0, 130.0))
+    obs = see(robot, rig, left=40.0, right=40.0, touch_left=(1500.0, 0.0), touch_right=(0.0, 130.0))
     assert (obs["left_tactile_f1.touch"], obs["left_tactile_f2.touch"]) == (1.0, 0.0)
     assert obs["right_tactile_f2.force"] == pytest.approx(130, abs=15)
     assert close_both(robot) == (40.0, 90.0)
@@ -398,7 +398,7 @@ def test_each_arm_uses_its_own_table_position_and_zero(make_robot, rig, kind):
 @pytest.mark.parametrize("arm", ["left", "right"])
 def test_contact_stop_only_affects_its_own_gripper(make_robot, rig, kind, arm):
     robot = make_robot(kind, rig["config"]())
-    see(robot, rig, left=40.0, right=40.0, **{f"touch_{arm}": (1200.0, 0.0)})
+    see(robot, rig, left=40.0, right=40.0, **{f"touch_{arm}": (1500.0, 0.0)})  # one pad: limit 1200
     action = {**dict.fromkeys(ARM_KEYS, 7.0), f"{LEFT}.pos": 90.0, f"{RIGHT}.pos": 90.0}
     given = dict(action)
     sent = robot.send_action(action)
@@ -411,12 +411,13 @@ def test_contact_stop_only_affects_its_own_gripper(make_robot, rig, kind, arm):
 
 def test_contact_stop_band_hold_release_and_opening(make_robot, rig):
     robot = make_robot("ob15_arms", rig["config"]())
-    see(robot, rig, left=40.0, touch_left=(1200.0, 0.0))
+    # One pad pressed: limit 1200, release 960 (1000 / 800 scaled to the one-pad limit)
+    see(robot, rig, left=40.0, touch_left=(1500.0, 0.0))
     assert close_both(robot)[0] == 40.0
-    see(robot, rig, left=39.0, touch_left=(900.0, 0.0))  # inside the band: the hold point stays
+    see(robot, rig, left=39.0, touch_left=(1100.0, 0.0))  # inside the band: the hold point stays
     assert close_both(robot)[0] == 40.0
     assert close_both(robot, 10.0)[0] == 10.0  # opening always passes
-    see(robot, rig, left=39.0, touch_left=(900.0, 0.0))
+    see(robot, rig, left=39.0, touch_left=(1100.0, 0.0))
     close_both(robot)  # held again
     see(robot, rig, left=39.0, touch_left=(700.0, 0.0))
     assert 43.0 < close_both(robot)[0] <= 54.0  # released with the trigger closing: re-grip, at most 15 ahead
@@ -547,7 +548,9 @@ def test_configure_failure_closes_the_boards(make_robot, rig):
 
 def test_board_lost_mid_session_gives_zeros_one_error_and_keeps_the_hold(make_robot, rig, caplog):
     robot = make_robot("ob15_arms", rig["config"]())
-    see(robot, rig, left=40.0, right=40.0, touch_left=(1200.0, 0.0), touch_right=(120.0, 0.0))
+    see(
+        robot, rig, left=40.0, right=40.0, touch_left=(1500.0, 0.0), touch_right=(120.0, 0.0)
+    )  # one pad: 1200
     assert close_both(robot) == (40.0, 90.0)
     rig["left"].dead = True
     time.sleep(0.2)
@@ -723,13 +726,28 @@ def test_first_contacts(stop_only, event):
         assert sent == [100.0] * 4
 
 
-def test_one_pad_still_stops_at_the_limit(stop_only):
+def test_one_pad_stops_only_at_its_own_limit(stop_only):
+    """Only one pad pressed: the arm pushes one finger against the object, and the jaws must close on to
+    reach it with the other. The stop acts at 1200 there, letting go below 900 (600 / 450 scaled)."""
     assert stop_only("left", 60.0, 100.0, (300.0, 10.0)) == 100.0
-    assert stop_only("left", 61.0, 100.0, (650.0, 10.0)) == 61.0  # the 600 stop acts on either pad
-    assert stop_only("left", 61.0, 100.0, (500.0, 10.0)) == 61.0  # held inside the band
-    # released with the trigger closing: re-grip at 125 %/s, and the stop on one pad still catches it
-    assert stop_only("left", 61.0, 100.0, (400.0, 10.0)) == pytest.approx(61.0 + 125.0 * FRAME_S)
-    assert stop_only("left", 62.0, 100.0, (650.0, 10.0)) == 62.0
+    assert stop_only("left", 61.0, 100.0, (900.0, 10.0)) == 100.0
+    assert stop_only("left", 62.0, 100.0, (1250.0, 10.0)) == 62.0
+    assert stop_only("left", 62.0, 100.0, (950.0, 10.0)) == 62.0  # held inside the band
+    assert stop_only("left", 62.0, 100.0, (850.0, 10.0)) > 62.0  # let go
+    # the other pad lightly touched but far weaker (below a quarter) still counts as one pad
+    assert stop_only("left", 63.0, 100.0, (900.0, 150.0)) > 63.0
+    # both pads: the 600 stop on the strongest pad, as before
+    assert stop_only("left", 64.0, 100.0, (650.0, 200.0)) == 64.0
+
+
+def test_one_pad_limit_is_a_setting(rig):
+    assert LeftGripperTactileConfig().contact_stop_one_pad_limit == 1200.0
+    assert LeftGripperTactileConfig().contact_two_pad_ratio == 0.25
+    cfg = rig["config"]()
+    cfg.left.contact_stop_one_pad_limit = 0.0  # never below the stop's own limit: as before
+    step = make_step(cfg)
+    assert step("left", 60.0, 100.0, (650.0, 10.0)) == 60.0
+    assert step("right", 60.0, 100.0, (650.0, 10.0)) == 100.0
 
 
 def test_handover_closing_past_the_other_gripper(stop_only):
@@ -754,11 +772,12 @@ def test_the_second_pad_level_is_a_setting(rig):
     assert step("right", 50.0, 100.0, (200.0, 10.0)) == 100.0
 
 
-def test_slow_mode_ends_when_the_second_pad_lets_go_only_if_both_feel_nothing(stop_only):
+def test_slow_mode_ends_when_only_one_pad_still_feels_it(stop_only):
+    """A pad pressed by the arm kept slow closing on to 82 % with nothing between the jaws (2026-12-21)."""
     stop_only("left", 50.0, 50.0, 10.0)
     stop_only("left", 50.0, 100.0, (300.0, 200.0))
-    for _ in range(10):  # one pad still pressed: stays slow
-        assert stop_only("left", 50.0, 100.0, (300.0, 10.0)) < 70.0
+    sent = [stop_only("left", 50.0, 100.0, (300.0, 10.0)) for _ in range(8)]
+    assert max(sent[:5]) < 55.0 and sent[6:] == [100.0, 100.0]  # 0.2 s at 25.8 Hz, then free
 
 
 def test_spike_while_open_inverted():
@@ -1376,3 +1395,72 @@ def test_no_regrip_while_the_trigger_is_not_closing(stop_only):
     stop_only("left", 50.0, 99.0, 700.0)
     assert stop_only("left", 50.0, 50.0, 300.0) == 50.0  # let go with the trigger where the jaws are
     assert stop_only("left", 50.0, 50.0, 300.0) == 50.0
+
+
+# --- one pad pressed by the arm ------------------------------------------------------------------------------
+# A handover where the left gripper came at the block (held by the right one) off-centre: the arm pressed its
+# finger 2 flat against the block before finger 1 was anywhere near it. Limit 600 / release 450, re-grip
+# below / firm 250. (position, command sent, finger 1, finger 2) per frame at 29.9 Hz.
+LEFT_034007_182_300 = [
+    (0.3, 2.6, 15, 128), (0.3, 7.4, 16, 144), (0.5, 10.9, 14, 177), (1.4, 16.7, 11, 182), (6.1, 22.5, 13, 263), (9.3, 27.1, 15, 271), (12.6, 29.6, 10, 266), (16.7, 34.5, 11, 309), (20.7, 37.8, 8, 386), (24.6, 41.7, 11, 512), (28.8, 28.8, 11, 638), (32.9, 28.8, 8, 668), (36.4, 28.8, 10, 797), (38.2, 28.8, 12, 950), (38.6, 28.8, 12, 905), (38.0, 28.8, 7, 875), (35.5, 28.8, 8, 900), (32.7, 28.8, 9, 878), (31.1, 28.8, 8, 899), (30.6, 28.8, 9, 800), (30.1, 28.8, 6, 603), (29.7, 28.8, 9, 479), (29.5, 30.0, 9, 379), (29.3, 30.6, 10, 292), (29.4, 30.9, 11, 267), (29.8, 31.4, 12, 250), (29.9, 36.7, 14, 251), (30.3, 41.0, 12, 247), (31.0, 45.5, 18, 239), (32.6, 47.6, 20, 239), (36.1, 51.1, 20, 231), (39.4, 54.3, 28, 237), (43.4, 58.4, 28, 227), (47.2, 47.2, 27, 216), (49.8, 50.2, 25, 217), (52.7, 53.2, 23, 221), (54.8, 55.2, 34, 214), (55.4, 55.9, 26, 214), (55.0, 56.4, 28, 216), (55.0, 56.9, 25, 204), (55.4, 57.4, 35, 207), (56.0, 57.9, 28, 206), (56.4, 58.4, 32, 208), (56.8, 58.8, 33, 204), (57.3, 59.3, 30, 196), (57.9, 59.8, 28, 181), (58.3, 60.4, 25, 161), (58.9, 60.9, 22, 148), (59.3, 61.4, 30, 139), (59.8, 61.9, 22, 139), (60.3, 62.4, 24, 147), (60.8, 63.0, 28, 166), (61.3, 63.5, 25, 151), (61.8, 64.0, 25, 133), (62.3, 64.4, 24, 117), (62.7, 64.9, 27, 114), (63.3, 65.4, 25, 115), (63.8, 65.9, 22, 98), (64.3, 66.5, 25, 99), (64.9, 67.1, 20, 101), (65.4, 67.7, 23, 97), (65.8, 68.0, 21, 85), (66.3, 68.6, 25, 75), (66.9, 68.9, 25, 64), (67.3, 69.2, 22, 51), (67.9, 69.9, 20, 50), (68.3, 70.4, 23, 54), (68.7, 70.9, 22, 56), (69.3, 71.3, 28, 53), (69.8, 71.8, 25, 42), (70.4, 72.3, 20, 37), (70.8, 72.8, 19, 45), (71.4, 73.2, 24, 51), (71.8, 73.8, 20, 52), (72.4, 74.3, 23, 61), (72.8, 74.7, 24, 62), (73.3, 75.4, 36, 59), (73.9, 76.1, 26, 59), (74.3, 76.4, 22, 53), (74.7, 76.8, 23, 57), (75.4, 77.3, 22, 50), (75.8, 77.9, 25, 50), (76.2, 78.5, 27, 56), (76.8, 79.1, 27, 58), (77.4, 79.6, 24, 57), (77.7, 79.8, 25, 55), (78.3, 80.3, 21, 56), (78.9, 80.9, 24, 51), (79.3, 81.5, 27, 51), (79.8, 81.8, 37, 56), (80.4, 82.5, 32, 54), (80.9, 83.0, 26, 54), (81.2, 83.6, 22, 51), (82.0, 62.3, 23, 50), (82.4, 43.6, 25, 51), (82.6, 30.5, 25, 51), (82.2, 21.4, 24, 55), (81.0, 14.9, 22, 60), (77.4, 10.5, 22, 58), (72.4, 7.3, 24, 62), (66.4, 5.1, 20, 55), (60.3, 3.6, 19, 61), (53.5, 2.5, 19, 68), (46.5, 1.8, 18, 72), (39.8, 1.2, 16, 84), (32.7, 0.9, 18, 93), (25.8, 0.6, 17, 96), (18.7, 0.4, 16, 104), (12.9, 0.3, 16, 116), (8.3, 0.2, 14, 131), (5.1, 0.1, 17, 158), (3.7, 0.1, 12, 170), (2.5, 0.1, 12, 186), (1.8, 0.0, 18, 203), (1.3, 0.0, 17, 202), (0.9, 0.0, 16, 193), (0.7, 0.0, 12, 184), (0.5, 0.0, 13, 205), (0.4, 1.3, 12, 208),
+]  # fmt: skip
+LEFT_034007_300_430 = [
+    (0.4, 1.3, 12, 208), (0.3, 5.4, 21, 206), (0.7, 9.5, 19, 201), (1.3, 14.7, 17, 190), (3.4, 19.4, 22, 173), (6.6, 23.2, 15, 165), (10.1, 26.7, 18, 189), (14.0, 30.5, 18, 230), (18.0, 34.5, 13, 296), (22.1, 39.7, 12, 375), (26.1, 43.2, 18, 567), (30.0, 30.0, 16, 614), (34.1, 30.0, 20, 677), (37.5, 30.0, 17, 715), (39.6, 30.0, 18, 837), (40.0, 30.0, 20, 915), (39.6, 30.0, 24, 874), (37.0, 30.0, 21, 800), (34.0, 30.0, 15, 694), (32.5, 30.0, 15, 596), (31.7, 30.0, 12, 550), (31.3, 30.0, 11, 532), (30.9, 30.0, 11, 510), (30.7, 30.0, 8, 514), (30.5, 30.0, 10, 503), (30.5, 30.0, 10, 501), (30.5, 30.0, 11, 532), (30.5, 30.0, 18, 558), (30.5, 30.0, 15, 545), (30.5, 30.0, 16, 512), (30.5, 30.0, 18, 488), (30.5, 30.0, 17, 465), (30.5, 31.0, 21, 453), (30.5, 31.5, 21, 441), (30.5, 32.0, 20, 442), (30.9, 32.5, 14, 460), (31.0, 33.1, 15, 471), (31.3, 33.6, 14, 470), (31.9, 34.0, 15, 468), (32.5, 34.6, 22, 476), (33.0, 35.0, 16, 469), (33.5, 35.5, 18, 473), (34.1, 36.1, 17, 475), (34.5, 36.7, 13, 469), (35.0, 37.2, 13, 473), (35.5, 37.6, 14, 468), (35.9, 38.0, 18, 474), (36.5, 38.5, 13, 467), (37.1, 39.2, 11, 470), (37.6, 39.8, 13, 467), (38.2, 40.6, 16, 470), (38.8, 41.0, 13, 470), (39.2, 41.4, 16, 468), (39.8, 41.9, 12, 462), (40.4, 42.2, 14, 439), (40.8, 42.8, 11, 406), (41.3, 43.5, 9, 382), (41.8, 43.8, 11, 351), (42.3, 44.4, 12, 309), (42.9, 44.9, 13, 289), (43.3, 45.4, 16, 263), (43.8, 49.1, 16, 246), (44.3, 53.4, 17, 236), (45.0, 45.0, 16, 235), (46.8, 47.3, 15, 242), (49.2, 49.7, 19, 235), (50.7, 51.2, 28, 232), (51.0, 51.7, 28, 229), (50.4, 52.2, 26, 232), (50.6, 52.6, 26, 226), (51.2, 53.1, 32, 222), (51.6, 53.6, 36, 221), (51.9, 54.2, 40, 224), (52.3, 54.7, 50, 217), (52.7, 55.2, 44, 222), (53.2, 55.7, 47, 218), (53.6, 56.2, 57, 220), (54.0, 56.9, 65, 216), (54.5, 57.5, 66, 214), (54.9, 58.1, 78, 218), (55.5, 58.6, 92, 222), (55.9, 59.1, 89, 221), (56.4, 59.6, 99, 220), (56.8, 60.0, 114, 225), (57.3, 60.6, 127, 222), (57.8, 61.1, 141, 226), (58.1, 61.5, 148, 231), (58.7, 61.9, 167, 234), (59.0, 62.4, 181, 242), (59.4, 62.9, 185, 241), (59.8, 63.4, 208, 244), (60.2, 63.9, 217, 250), (60.6, 64.6, 247, 255), (61.0, 65.0, 254, 261), (61.2, 65.5, 269, 274), (61.8, 66.0, 285, 275), (62.1, 66.9, 301, 273), (62.7, 67.5, 328, 294), (63.1, 67.9, 348, 311), (63.5, 68.5, 364, 320), (64.1, 69.0, 390, 341), (64.4, 69.3, 401, 345), (64.8, 69.8, 425, 355), (65.2, 70.3, 446, 376), (65.6, 70.8, 466, 387), (65.9, 71.3, 475, 397), (66.4, 71.7, 498, 410), (66.6, 72.3, 508, 425), (67.1, 72.8, 534, 439), (67.3, 73.5, 546, 442), (67.5, 73.8, 564, 460), (67.7, 74.1, 567, 464), (68.3, 68.3, 601, 481), (68.8, 68.3, 632, 496), (68.8, 68.3, 637, 502), (68.2, 68.2, 635, 505), (67.1, 68.2, 595, 482), (67.0, 68.2, 589, 476), (67.0, 68.2, 587, 476), (67.0, 68.2, 590, 478), (67.0, 68.2, 584, 475), (67.0, 68.2, 590, 482), (67.0, 68.2, 584, 478), (67.0, 68.2, 588, 474), (67.0, 68.2, 592, 484), (67.0, 67.4, 583, 480), (67.0, 47.2, 597, 480), (66.7, 33.0, 590, 477), (65.8, 23.1, 552, 460), (64.0, 16.2, 471, 413), (60.6, 11.3, 351, 314),
+]  # fmt: skip
+LEFT_034007_440_470 = [
+    (5.2, 0.3, 43, 225), (3.8, 0.2, 49, 225), (2.6, 0.2, 38, 210), (1.9, 0.1, 41, 206), (1.4, 0.1, 40, 210), (0.9, 0.1, 32, 208), (0.7, 0.0, 34, 207), (0.5, 0.0, 29, 210), (0.4, 0.0, 22, 216), (0.3, 4.8, 24, 216), (0.3, 9.0, 25, 212), (0.5, 13.5, 17, 210), (1.4, 17.0, 23, 199), (4.0, 22.5, 19, 193), (8.2, 26.6, 20, 205), (11.7, 30.5, 19, 194), (15.7, 35.2, 17, 169), (19.9, 38.6, 19, 165), (24.1, 42.3, 15, 176), (28.1, 46.0, 15, 170), (32.7, 50.2, 13, 159), (36.5, 56.1, 16, 143), (41.7, 59.8, 19, 133), (44.6, 63.6, 22, 136), (48.4, 67.3, 28, 114), (52.5, 52.5, 130, 172), (56.7, 57.2, 352, 467), (59.7, 59.7, 567, 690), (61.3, 59.7, 748, 939), (61.6, 59.7, 767, 966), (60.9, 59.7, 736, 913),
+]  # fmt: skip
+
+
+def _replay_034007(step, frames, first, closing_from, opening_from):
+    """Commands for a recording; the trigger: as recorded before closing_from, 99 until opening_from, then
+    as recorded (opening is never limited, so the recorded command there is the trigger)."""
+    sent = []
+    for i, (pos, cmd, f1, f2) in enumerate(frames):
+        frame = first + i
+        goal = 99.0 if closing_from <= frame < opening_from else cmd
+        sent.append(step("left", pos, goal, (f1, f2), 1 / 29.9))
+    return sent
+
+
+def test_replay_034007_one_pad_no_longer_stops_the_gripper(capped):
+    frames, first = LEFT_034007_182_300, 182
+    sent = _replay_034007(capped, frames, first, 182, 275)
+    pos = [f[0] for f in frames]
+    k = lambda frame: frame - first  # noqa: E731
+    # It stopped at 28.8 when finger 2 passed 600 (frame 192, up to 905), then crept on to 82 over nothing.
+    # Now it closes on at the capped speed throughout: never held, never slowed to the jaws.
+    for i in range(k(186), k(275)):
+        assert sent[i] >= min(pos[i] + 4.0, 99.0)
+    steps = [b - a for a, b in zip(sent[: k(275)], sent[1 : k(275)], strict=False)]
+    assert max(steps) <= 125.0 / 29.9 + 1e-6
+    assert sent[k(275) :] == [f[1] for f in frames[k(275) :]]  # opening: as asked
+
+
+def test_replay_034007_one_pad_then_both_grip_at_the_stop(capped):
+    frames, first = LEFT_034007_300_430, 300
+    sent = _replay_034007(capped, frames, first, 300, 426)
+    pos = [f[0] for f in frames]
+    k = lambda frame: frame - first  # noqa: E731
+    both = next(i for i, (_, _, f1, f2) in enumerate(frames) if min(f1, f2) > 60 and max(f1, f2) > 150)
+    assert first + both == 377  # finger 1 reached the block
+    # One pad only until then (finger 2 up to 915): it held at 30.0 and crept for 1.3 s. Now: no stop, no slowing.
+    for i in range(k(303), both):
+        assert sent[i] >= min(pos[i] + 4.0, 99.0)
+    assert sent[both] <= pos[both] + 0.01  # both pads: brake, then slow closing as before
+    for i in range(both, k(412)):
+        assert sent[i + 1] - sent[i] <= 15.0 / 29.9 + max(pos[i + 1] - pos[i], 0.0) + 1e-6
+    stop = next(i for i in range(both, len(frames)) if max(frames[i][2:]) > 600)
+    assert first + stop == 412 and sent[stop] == pos[stop]  # the 600 stop (601 / 481), as before
+    assert sent[k(426) :] == [f[1] for f in frames[k(426) :]]
+
+
+def test_replay_034007_the_good_grip_is_unchanged(capped):
+    frames, first = LEFT_034007_440_470, 440
+    sent = _replay_034007(capped, frames, first, 450, 999)
+    pos = [f[0] for f in frames]
+    k = lambda frame: frame - first  # noqa: E731
+    for i in range(k(452), k(465)):  # finger 2 alone (133-211): free, as recorded
+        assert sent[i] >= min(pos[i] + 4.0, 99.0)
+    assert sent[k(465)] <= pos[k(465)] + 0.01  # both pads (129 / 171): brake
+    assert sent[k(467)] == pos[k(467)] == sent[k(468)]  # 567 / 690: the 600 stop, held as recorded
