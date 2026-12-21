@@ -114,8 +114,15 @@ class GripperTactileConfig:
     # always allowed). Needs enabled=True. Units = corrected magnetometer change
     # (150 ~ firm press; crosstalk is already removed, so closing on nothing reads ~0-50).
     contact_stop: bool = True  # active only when enabled=True
-    contact_stop_limit: float = 1000.0  # stop closing above this force
-    contact_stop_release: float = 800.0  # closing allowed again once the force is below this
+    # Gentle first, firmer on evidence (2026-12-21): the stop starts at contact_stop_limit (250 held a block
+    # through a lift and shake, and a mandarin without visible flattening). Each re-grip after a collapse
+    # (see contact_regrip_*) raises it by contact_stop_tighten, up to contact_stop_limit_max; opening and
+    # letting go starts the next grasp at contact_stop_limit again. The release and the re-grip levels
+    # scale with it. contact_stop_tighten = 1 keeps one fixed limit.
+    contact_stop_limit: float = 250.0  # stop closing above this force
+    contact_stop_release: float = 187.5  # closing allowed again once the force is below this
+    contact_stop_tighten: float = 1.6
+    contact_stop_limit_max: float = 600.0
     # One pad only (the weaker pad at most contact_slow_other_pad, or below contact_two_pad_ratio of the
     # stronger one): the arm is pushing one finger against the object, and the jaws must close on for the other
     # finger to reach it. In a handover the left gripper stopped at 29 % on one pad and took 3.7 s to grip
@@ -130,7 +137,11 @@ class GripperTactileConfig:
     # contact_slow_clear_s, or it is opened by
     # contact_slow_reopen %. Without it, an object that slipped or gave way after a stop let the
     # gripper slam shut (2026-12-20). Opening is never limited. contact_slow_speed = 0 turns it off.
-    contact_slow_force: float = 150.0
+    contact_slow_force: float = 150.0  # used only with contact_rise = 0
+    # First contact = both pads more than contact_rise above what each read the last time the jaws were open
+    # (within 5 % of the open end). A squeeze leaves 60-120 on the pads for a few seconds (2026-12-21), which a
+    # fixed level would take for contact. 0 = the fixed contact_slow_force on the strongest pad, as before.
+    contact_rise: float = 60.0
     # ...and only once the other pad also feels more than this. Real grips load both pads at once; the
     # other gripper's magnets passing close, or a brush, load one (2026-12-20). 0 = either pad is enough.
     contact_slow_other_pad: float = 60.0
@@ -138,15 +149,16 @@ class GripperTactileConfig:
     contact_slow_reopen: float = 5.0
     contact_slow_clear_s: float = 0.2
     # Re-grip: when a contact stop lets go (force below contact_stop_release) with the trigger still closing,
-    # and the force is below contact_regrip_below (None = contact_stop_release), close at contact_regrip_speed
-    # (% of the range per second) until both pads are firm again (contact_regrip_firm; None =
-    # contact_stop_release), then brake and go on as slow closing. The block nearly dropped in a handover when
+    # and the force is below contact_regrip_below (None = half of contact_stop_limit), close at
+    # contact_regrip_speed (% of the range per second) until both pads are firm again (contact_regrip_firm;
+    # None = contact_stop_release), then brake and go on as slow closing. Both are levels for the first
+    # limit and scale with it as it tightens. The block nearly dropped in a handover when
     # the other gripper let go and slow closing took 1.2 s to grip again (2026-12-21). It ends contact_regrip_travel
     # (% of the range) past the point the stop held, so an object that gives way is not crushed at speed (that
     # needed 12 % in the handover; the object that gave way on 2026-12-20 had already let the jaws 15 % further).
     # At most contact_regrip_max times per grasp; the count starts again once the gripper is opened.
     # contact_regrip_speed = 0 turns it off.
-    contact_regrip_speed: float = 125.0
+    contact_regrip_speed: float = 90.0
     contact_regrip_travel: float = 15.0
     contact_regrip_below: float | None = None
     contact_regrip_firm: float | None = None
@@ -154,7 +166,9 @@ class GripperTactileConfig:
     # Closing never goes faster than this (% of the range per second; 125 = a full close in 0.8 s), also
     # without contact and with contact_stop off: at full speed (~170) the jaws went ~11 % past a contact
     # stop and the force reached 1687 with the limit at 600 (2026-12-20). Opening is not limited. 0 = off.
-    close_speed_max: float = 125.0
+    # 90: the jaws coast ~4.5 % after braking instead of ~7.5 % at 125, so first contact with a mandarin
+    # peaked at 282 instead of 623 (2026-12-21); a full close takes 1.1 s.
+    close_speed_max: float = 90.0
     # Raw servo position grows as the PincOpen closes (941 open -> 2419 closed).
     closed_is_high_raw: bool = True
 
@@ -276,18 +290,21 @@ class SlowClose:
         no_touch: bool = False,
         released: bool = False,
         strongest: float | None = None,
+        contact: bool | None = None,
     ) -> float:
         """Goal to send. ``force`` None = unknown; ``held`` = position held by the contact stop, if any;
         ``no_touch`` = there is nothing to grip (both pads feel nothing, or only one pad does; never True for a
         missing reading); ``released`` =
         the contact stop has just let go; ``strongest`` = the strongest pad's force (``force`` counts only
-        when both pads feel it), default ``force``."""
+        when both pads feel it), default ``force``; ``contact`` = first contact, default ``force`` above
+        ``self.force``."""
         if self.speed <= 0:
             return goal if held is None else held
         g, p = self.sign * goal, self.sign * present
         dt, self._t = min(max(now - self._t, 0.0), self.MAX_DT), now
         open_end = 0.0 if self.sign > 0 else -100.0
-        contact = force is not None and force > self.force
+        if contact is None:
+            contact = force is not None and force > self.force
         self._furthest = p if self.target is None else max(self._furthest, p)
         if not no_touch or contact or held is not None:
             self._clear_since = None
@@ -828,20 +845,37 @@ class _Arm:
         self.norm_last: float | None = None  # gripper position of the latest observation, LeRobot units
         self.hold_norm: float | None = None  # position held by the contact stop, LeRobot units
         release = self.cfg.contact_stop_release
+        self.open_pads: np.ndarray | None = None  # what each pad read the last time the jaws were open
+        self.tightened = 0  # times the limit was raised in this grasp
         self.slow = SlowClose(
             self.cfg.contact_slow_force,
             self.cfg.contact_slow_speed,
             self.cfg.contact_slow_reopen,
             self.cfg.contact_slow_clear_s,
             regrip_speed=self.cfg.contact_regrip_speed,
-            regrip_below=release if self.cfg.contact_regrip_below is None else self.cfg.contact_regrip_below,
-            regrip_firm=release if self.cfg.contact_regrip_firm is None else self.cfg.contact_regrip_firm,
+            regrip_below=self._first(self.cfg.contact_regrip_below, self.cfg.contact_stop_limit / 2),
+            regrip_firm=self._first(self.cfg.contact_regrip_firm, release),
             regrip_max=self.cfg.contact_regrip_max,
             regrip_travel=self.cfg.contact_regrip_travel,
         )
         self.cap = CloseSpeedCap(self.cfg.close_speed_max)
         self.stopping = False
         self.failing = False
+
+    @staticmethod
+    def _first(value: float | None, default: float) -> float:
+        return default if value is None else value
+
+    def set_tightened(self, n: int) -> None:
+        """Contact stop limit, release and re-grip levels for the n-th tightening of this grasp."""
+        cfg = self.cfg
+        limit = min(cfg.contact_stop_limit * cfg.contact_stop_tighten**n, cfg.contact_stop_limit_max)
+        scale = max(limit, cfg.contact_stop_limit) / cfg.contact_stop_limit
+        self.tightened = n
+        self.stop.limit = cfg.contact_stop_limit * scale
+        self.stop.release = cfg.contact_stop_release * scale
+        self.slow.regrip_below = self._first(cfg.contact_regrip_below, cfg.contact_stop_limit / 2) * scale
+        self.slow.regrip_firm = self._first(cfg.contact_regrip_firm, cfg.contact_stop_release) * scale
 
 
 class OB15Tactile:
@@ -1058,9 +1092,15 @@ class OB15Tactile:
             one_pad = not both or weak < arm.cfg.contact_two_pad_ratio * force
             limit = max(arm.cfg.contact_stop_one_pad_limit, arm.stop.limit) if one_pad else arm.stop.limit
             no_touch = not both or arm.sensor.peek_no_touch(present_raw, homing)
+            contact = None
+            if arm.cfg.contact_rise > 0:
+                if arm.slow.sign * arm.norm_last <= (0.0 if arm.slow.sign > 0 else -100.0) + 5.0:
+                    arm.open_pads = np.array(pads, dtype=float)
+                rise = pads if arm.open_pads is None else pads - arm.open_pads
+                contact = bool(rise.min() > arm.cfg.contact_rise)
         except Exception:  # reported by observation()
             # Blind: keep an existing hold (a force inside the band changes nothing), start no new one.
-            force, known, no_touch, limit = arm.stop.limit, None, False, arm.stop.limit
+            force, known, no_touch, limit, contact = arm.stop.limit, None, False, arm.stop.limit, None
         prev_hold = arm.stop.hold
         # The stop compares force * scale with its limit and release: the one-pad limit, same proportions.
         _, stopped = arm.stop.update(goal_raw, present_raw, force * arm.stop.limit / limit)
@@ -1079,5 +1119,13 @@ class OB15Tactile:
         if released and arm.slow.regrips < arm.slow.regrip_max and arm.slow.regrip_speed > 0:
             logger.info(f"tactile.{arm.name}: contact stop let go at force {force:.0f}; re-grip allowed")
         strongest = None if known is None else force
-        sent = arm.slow.update(goal, arm.norm_last, known, held, self._clock(), no_touch, released, strongest)
+        sent = arm.slow.update(
+            goal, arm.norm_last, known, held, self._clock(), no_touch, released, strongest, contact
+        )
+        if arm.slow.regrips != arm.tightened:  # a re-grip after a collapse tightens; a new grasp starts over
+            arm.set_tightened(arm.slow.regrips)
+            if arm.slow.regrips:
+                logger.info(
+                    f"tactile.{arm.name}: grip tightened, contact stop limit now {arm.stop.limit:.0f}"
+                )
         return action if sent == goal else {**action, arm.key: sent}

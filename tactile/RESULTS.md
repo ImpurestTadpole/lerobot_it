@@ -278,6 +278,23 @@ Expected for attempt 2 (servo model, finger 1 meeting the block at 52 % as in at
 how much the arm's push keeps growing as the jaws close: 700 if it does not, 1100-1650 if it grows at 10-25 per %
 as in the first 0.3 s of attempts 1 and 2. An estimate: not yet tried on the robot.
 
+### Gentle first, firmer on evidence (21 Dec 2026)
+
+One rule for every object; Owen: the robot cannot tell a soft object from a hard one beforehand.
+
+- The first squeeze is set by the jaw speed at contact: after the brake the jaws coast about v^2 / (2 x 898 %/s^2)
+  (7-8 % at 125 %/s, 4.5 % at 90), and holding the command does not shorten it (mandarin, `squeeze_out/`).
+- `close_speed_max` 90 (full close 1.1 s). First contact = both pads more than `contact_rise` (60) above what they
+  read when the jaws were last open, so the residual a squeeze leaves (60-120 for a few seconds) is not taken for
+  contact.
+- The stop starts at `contact_stop_limit` 250 (release 187.5). A re-grip after a collapse (the force below half the
+  limit with the trigger closing) raises it x `contact_stop_tighten` 1.6, up to `contact_stop_limit_max` 600
+  (250 -> 400 -> 600, at most 2 per grasp); opening starts the next grasp at 250. Release and re-grip levels scale.
+- Measured before building: mandarin peak 282 / settled 241 at these settings (623 / 542 before); the block held at
+  250 through a lift and a shake (`tactile_test_gentle_20261221_042355`): no collapse, and after the shaking the
+  chips show the block where it started (no slip). Replays of both, of 012437 (tightens to 400) and of the one-pad
+  attempts are in the tests. Not yet tried as a whole on the robot.
+
 ## Open problems
 
 1. Shape: the plan has 15 values per side, but each gripper has two fingers, so 30. Proposed: shape (30,) per side, with
