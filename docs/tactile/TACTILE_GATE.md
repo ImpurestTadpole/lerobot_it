@@ -24,7 +24,7 @@ Its limits stay for tactile as a policy input (later stage). Result on 21 Dec (f
 
 ## Known issues (from the PC2 report, not checked on PC1)
 
-- A hard block is squeezed to about 580 at first touch. Contact is detected one frame late. Fix planned in work with Ringo.
+- A hard block is squeezed to about 580 at first touch. Contact is detected one frame late.
 - The 20-grasp count and the drift test are not done.
 - Recordings in `~/tactile_tests` on PC2 are for diagnosis only, not training data.
 
