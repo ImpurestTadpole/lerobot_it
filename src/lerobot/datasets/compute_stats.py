@@ -24,6 +24,7 @@ from lerobot.configs import is_depth_map
 from lerobot.datasets.utils import load_depth_as_numpy
 from lerobot.processor import RelativeActionsProcessorStep
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.feature_utils import flatten_feature_names
 
 from .io_utils import load_image_as_numpy
 
@@ -786,7 +787,7 @@ def compute_relative_action_stats(
         exclude_joints = []
 
     action_dim = features[ACTION]["shape"][0]
-    action_names = features.get(ACTION, {}).get("names")
+    action_names = flatten_feature_names(features.get(ACTION, {}).get("names"))
     mask_step = RelativeActionsProcessorStep(
         enabled=True,
         exclude_joints=exclude_joints,
